@@ -25,10 +25,10 @@
    - 当个股（如 A 股）无直接 Polymarket 盘口时，自动切换为 **宏观风向标兜底**（美联储利率决议、衰退预期、中美宏观等）并显式标注，绝不混淆个股事件。
 5. **按需叠加 Reddit / TikTok 社区舆情**（`src/intel_fetcher.py`）
    - 仅在显式传入 `--social reddit,tiktok` 时才调用本机 `last30days` 引擎，日常分析 **0 社交额度消耗**；支持 `default`（完整深度）与 `quick`（快速省额度）两档。
-6. **20 套交易策略 + 护栏校验 + SQLite 历史对比 + 企业微信推送**（`strategies/*.yaml`、`src/decision_engine.py`、`src/storage.py`、`src/notifier.py`）
-   - Canonical 5 档动作口径（强烈买入 / 买入 / 观望 / 减仓 / 卖出）与市场阶段护栏（周末/盘前禁止给出即时盘中买卖指令）。
-   - SQLite 自动沉淀历史评分与 **Polymarket 赔率快照**，支持跨次分析异动对比。
-   - 内置企业微信 Webhook 推送器（自动将 Markdown 表格转为移动端友好列表，按 UTF-8 4096 字节安全分段）。
+6. **20 套交易策略自动匹配 + 双层仪表盘（完整归档 + AI 手机总结）+ 企业微信单条直达**（`src/strategy_router.py`、`src/decision_engine.py`、`src/storage.py`、`src/notifier.py`）
+   - 自动识别市场状态并从 20 套内置 YAML 策略中匹配最优策略（`--strategy auto`，支持 `main.py match` 查看 Top 候选排名）。
+   - 自动附带对应市场核心基准指数与异动必查提醒，配合 Canonical 5 档动作口径与市场阶段护栏。
+   - 保持 Layer 1 完整决策仪表盘原样式归档不变，同时新增 Layer 2 **AI 手机总结版**（一段话速览、一句话利好/风险、Top 3 Polymarket、关键压力位、观察条件与可执行策略方案），并内置企业微信 Emoji 清洗器避免客户端方块乱码、单只标的单条直达。
 
 ---
 
@@ -102,17 +102,18 @@ python main.py context 600519 --no-polymarket
 # 4. 大盘复盘（自动附带宏观 Polymarket 赔率，支持 cn / hk / us）
 python main.py market-review --region us
 
-# 5. 查看全部 20 套内置策略
+# 5. 查看全部 20 套内置策略 / 自动匹配个股最优策略排名
 python main.py strategies
+python main.py match NVDA 300308 --top 5
 
-# 6. 护栏校验、写入历史库并渲染决策仪表盘 Markdown
-python main.py render dashboard.json --save --out reports/NVDA_report.md
+# 6. 护栏校验、写入历史库并同时渲染「完整归档版 + AI 手机总结版」
+python main.py render dashboard.json --save --out reports/NVDA_report.md --mobile-out reports/NVDA_mobile.md
 
 # 7. 查询历史分析评分与 Polymarket 赔率快照
 python main.py history NVDA
 
-# 8. 将渲染好的报告推送至企业微信（自动读取 .env 中的 WECHAT_WEBHOOK_URL）
-python main.py notify --file reports/NVDA_report.md
+# 8. 将渲染好的报告（推荐手机总结版）推送至企业微信（自动读取 .env 中的 WECHAT_WEBHOOK_URL）
+python main.py notify --file reports/NVDA_mobile.md
 ```
 
 ---
@@ -133,9 +134,10 @@ stock-analysis/
 │   ├── quant_factors.py     # 14组机构级量化多因子
 │   ├── intel_fetcher.py     # Polymarket Gamma 采集 + 按需 last30days 桥接
 │   ├── strategy_loader.py   # 20套 YAML 策略加载器（支持中英文别名）
-│   ├── decision_engine.py   # 上下文打包、交易纪律护栏与仪表盘渲染
+│   ├── strategy_router.py   # 市场状态识别与 20 套策略自动适配打分
+│   ├── decision_engine.py   # 上下文打包、护栏校验、完整版与手机版双层渲染
 │   ├── storage.py           # SQLite 历史评分与赔率快照存储
-│   └── notifier.py          # 企业微信 Webhook 分段推送器
+│   └── notifier.py          # 企业微信 Webhook 分段推送与 Emoji 清洗器
 ├── strategies/              # 20套自然语言交易策略 YAML
 ├── tests/
 │   └── test_core.py         # 确定性单元测试

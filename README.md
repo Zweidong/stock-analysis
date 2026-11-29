@@ -25,8 +25,10 @@ An intelligent, local-first multi-market stock analysis engine combining **multi
   - Automatic **macro benchmark fallback** (Fed rate decision, recession odds, macro/geopolitical events) when a stock (e.g., China A-shares) has no direct company-specific Polymarket market.
 - **On-Demand Reddit & TikTok Social Intelligence** (`src/intel_fetcher.py`)
   - Triggered **only** when explicitly requested via `--social reddit,tiktok`, bridging to the local `last30days` engine (`--emit=json`) so daily runs consume zero social-scraping credits.
-- **20 Built-in Trading Strategies & Guardrailed Decision Dashboard** (`strategies/*.yaml`, `src/decision_engine.py`, `src/storage.py`, `src/notifier.py`)
-  - Canonical 5-band scoring (`Strong Buy / Buy / Watch / Reduce / Sell`), market-phase guardrails (prevents intraday buy/sell instructions on weekends/pre-market), SQLite historical tracking (including Polymarket odds snapshots & cross-run delta comparison), and WeCom (Enterprise WeChat) auto-chunked Markdown push.
+- **Auto Optimal Strategy Router & 20 Built-in Trading Strategies** (`src/strategy_router.py`, `strategies/*.yaml`)
+  - Automatically detects market regime and ranks all 20 YAML strategies (`--strategy auto` default, or inspect rankings via `main.py match <CODES>`).
+- **Two-Layer Guardrailed Decision Dashboard & WeCom Push** (`src/decision_engine.py`, `src/storage.py`, `src/notifier.py`)
+  - Canonical 5-band scoring, market-phase guardrails, benchmark index & anomaly alerts, SQLite history tracking (with Polymarket odds snapshots), **Layer-1 full archival dashboard + Layer-2 AI mobile summary** (single-message WeCom delivery with actionable strategy execution plan & WeCom-safe emoji sanitization).
 
 ---
 
@@ -100,17 +102,18 @@ python main.py context 600519 --no-polymarket
 # 4. Market review with macro Polymarket benchmarks (cn / hk / us)
 python main.py market-review --region us
 
-# 5. List all 20 built-in trading strategies
+# 5. List all 20 built-in trading strategies / rank optimal strategy match
 python main.py strategies
+python main.py match NVDA 300308 --top 5
 
-# 6. Validate guardrails, save to SQLite, and render Decision Dashboard Markdown
-python main.py render dashboard.json --save --out reports/NVDA_report.md
+# 6. Validate guardrails, save to SQLite, and render BOTH full archive & AI mobile summary
+python main.py render dashboard.json --save --out reports/NVDA_report.md --mobile-out reports/NVDA_mobile.md
 
 # 7. Query historical analysis scores & Polymarket odds snapshots
 python main.py history NVDA
 
-# 8. Push a rendered Markdown report to WeCom (reads WECHAT_WEBHOOK_URL from .env)
-python main.py notify --file reports/NVDA_report.md
+# 8. Push a rendered Markdown report (mobile summary recommended) to WeCom (reads WECHAT_WEBHOOK_URL from .env)
+python main.py notify --file reports/NVDA_mobile.md
 ```
 
 ---
@@ -131,9 +134,10 @@ stock-analysis/
 │   ├── quant_factors.py     # 14 institutional quantitative factor groups
 │   ├── intel_fetcher.py     # Polymarket Gamma fetcher + on-demand last30days bridge
 │   ├── strategy_loader.py   # YAML strategy loader with EN/ZH alias matching
-│   ├── decision_engine.py   # Context builder, guardrails, and dashboard renderer
+│   ├── strategy_router.py   # Automatic regime detection & 20-strategy fit ranking
+│   ├── decision_engine.py   # Context builder, guardrails, full + mobile renderers
 │   ├── storage.py           # SQLite history & Polymarket odds snapshot store
-│   └── notifier.py          # WeCom webhook sender with UTF-8 byte chunking
+│   └── notifier.py          # WeCom webhook sender (UTF-8 chunking + emoji sanitizer)
 ├── strategies/              # 20 natural-language YAML trading strategies
 ├── tests/
 │   └── test_core.py         # Deterministic unit tests
