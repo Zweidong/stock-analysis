@@ -1,0 +1,678 @@
+# -*- coding: utf-8 -*-
+"""
+Decision Dashboard Context Builder, Guardrails, and Markdown Renderer.
+Faithful port of ZhuLinsen/daily_stock_analysis/src/analyzer.py,
+phase_decision_guardrail.py, and templates/report_markdown.j2.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.data_fetcher import fetch_stock_bundle
+from src.intel_fetcher import (
+    fetch_polymarket_signals,
+    fetch_social_intel_via_last30days,
+)
+from src.market_context import (
+    get_market_guidelines,
+    get_market_phase_context,
+    get_market_role,
+)
+from src.quant_factors import format_quant_factors_summary
+from src.stock_analyzer import (
+    StockTrendAnalyzer,
+    decision_band_for_score,
+)
+from src.storage import HistoryStore
+from src.strategy_loader import resolve_strategy
+
+
+CORE_TRADING_DISCIPLINE_ZH = """## 核心交易纪律基线（必须严格遵守）
+
+1. **严进策略（不追高）**：乖离率(MA5) < 2% 为最佳买点区间；2%-5% 可小仓介入；> 5% 严禁追高（直接判定为“观望”；仅强势多头趋势股可适当放宽至 7.5% 轻仓追踪并严设止损）。
+2. **趋势交易（顺势而为）**：MA5 > MA10 > MA20 多头排列为做多前提；空头排列坚决不做多；均线发散上行优于均线粘合。
+3. **效率优先（筹码与量能）**：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌；A股筹码 90% 集中度 < 15% 为集中，获利比例 70%-90% 需警惕获利回吐，现价高于平均成本 5%-15% 为健康。
+4. **买点偏好（回踩支撑）**：最佳买点为缩量回踩 MA5 支撑；次优买点为回踩 MA10 支撑；跌破 MA20 观望。
+5. **风险排查一票否决**：重点排查减持公告、业绩预亏/暴雷、监管处罚、重大诉讼、大额解禁、行业政策利空。
+6. **估值关注（PE/PB）**：PE/PB 明显偏高时须在风险点中明确说明。
+7. **Canonical 评分与动作口径**：
+   - 80-100：强烈买入 (`action=buy`, `decision_type=buy`)
+   - 60-79：买入 (`action=buy`, `decision_type=buy`)
+   - 40-59：观望 (`action=watch`, `decision_type=hold`)
+   - 20-39：减仓 (`action=reduce`, `decision_type=sell`)
+   - 0-19：卖出 (`action=sell`, `decision_type=sell`)
+   - 若分数与最终动作因护栏降级不一致，必须在 `guardrail_reason` 中说明原因。
+8. **市场阶段与防幻觉护栏**：
+   - 盘前/非交易日严禁伪造今日盘中走势，且不支持“立即买入/卖出”等即时盘中动作。
+   - 缺失数据（如海外市场无筹码分布、无主力资金流）必须诚实标注不可用，严禁编造。
+   - 舆情信息必须附带具体日期（YYYY-MM-DD），忽略过期或无明确日期的消息。
+9. **预测市场（Polymarket）与社交舆情交叉验证**：
+   - 重点关注 Polymarket 赔率百分比（%）及其日/周/月变化幅度（pct），忽略成交金额噪音。
+   - 若个股直接相关的风险盘口（高管离任、信用降级、财报暴雷、跌破关键价位等）概率 ≥ 50% 或周涨幅 ≥ +15 pct，必须写入 `risk_alerts` 并在综合置信度/仓位建议中体现。
+   - 若 Polymarket 处于宏观风向标兜底模式（`macro_fallback`，常见于 A 股/港股），须明确标注为宏观环境参考，严禁与个股事件混淆。
+"""
+
+
+def _fmt_amount(val: Optional[float], currency: str = "CNY") -> str:
+    if val is None:
+        return "N/A"
+    abs_v = abs(val)
+    if currency in ("CNY", "HKD", "TWD"):
+        if abs_v >= 1e8:
+            return f"{val / 1e8:.2f}亿"
+        if abs_v >= 1e4:
+            return f"{val / 1e4:.2f}万"
+        return f"{val:.2f}"
+    if abs_v >= 1e9:
+        return f"{val / 1e9:.2f}B {currency}"
+    if abs_v >= 1e6:
+        return f"{val / 1e6:.2f}M {currency}"
+    return f"{val:.2f} {currency}"
+
+
+def build_analysis_context(
+    raw_code: str,
+    strategy_name: Optional[str] = None,
+    days: int = 120,
+    bias_threshold: float = 5.0,
+    include_polymarket: bool = True,
+    pm_keywords: Optional[List[str]] = None,
+    social_sources: Optional[List[str]] = None,
+    social_depth: str = "default",
+) -> Dict[str, Any]:
+    """
+    Execute the complete quantitative + technical + fundamental + phase + intel data pipeline
+    for a single stock code and return a structured context pack.
+    """
+    bundle = fetch_stock_bundle(raw_code, days=days)
+    code = bundle["code"]
+    market = bundle["market"]
+    stock_name = bundle["stock_name"]
+    df = bundle["df"]
+
+    analyzer = StockTrendAnalyzer(bias_threshold=bias_threshold)
+    trend_res = analyzer.analyze(df, code)
+
+    latest_bar: Dict[str, Any] = {}
+    prev_bar: Dict[str, Any] = {}
+    vol_change_ratio = None
+    if df is not None and not df.empty:
+        row = df.iloc[-1]
+        latest_bar = {
+            "date": str(row["date"]),
+            "open": round(float(row["open"]), 4),
+            "high": round(float(row["high"]), 4),
+            "low": round(float(row["low"]), 4),
+            "close": round(float(row["close"]), 4),
+            "volume": round(float(row["volume"]), 2),
+            "amount": round(float(row["amount"]), 2),
+            "pct_chg": round(float(row["pct_chg"]), 2),
+        }
+        if len(df) >= 2:
+            p_row = df.iloc[-2]
+            prev_bar = {
+                "date": str(p_row["date"]),
+                "close": round(float(p_row["close"]), 4),
+                "volume": round(float(p_row["volume"]), 2),
+            }
+            if float(p_row["volume"]) > 0:
+                vol_change_ratio = round(float(row["volume"]) / float(p_row["volume"]), 2)
+
+    phase_ctx = get_market_phase_context(market, latest_bar.get("date"))
+    strategy_spec = resolve_strategy(strategy_name) if strategy_name else None
+    store = HistoryStore()
+    recent_history = store.get_recent(code, limit=5)
+
+    sources_list = list(bundle["sources"])
+    errors_list = list(bundle["errors"])
+
+    # Layer A: Polymarket prediction market odds (Default ON, 0 ScrapeCreators credits)
+    polymarket_data: Optional[Dict[str, Any]] = None
+    if include_polymarket:
+        try:
+            polymarket_data = fetch_polymarket_signals(
+                code=code,
+                stock_name=stock_name,
+                market=market,
+                extra_keywords=pm_keywords,
+            )
+            prev_by_slug = store.get_latest_polymarket_by_slug(code)
+            for m in polymarket_data.get("markets") or []:
+                prev = prev_by_slug.get(m.get("slug", ""))
+                outcomes = m.get("outcomes") or []
+                if (
+                    prev
+                    and outcomes
+                    and prev.get("prob_pct") is not None
+                    and prev.get("top_outcome") == outcomes[0].get("label")
+                ):
+                    cur_p = outcomes[0].get("prob_pct")
+                    if cur_p is not None:
+                        m["prev_prob_pct"] = prev["prob_pct"]
+                        m["prev_captured_at"] = str(prev.get("captured_at", ""))[:16]
+                        m["since_last_run_pts"] = round(float(cur_p) - float(prev["prob_pct"]), 1)
+            if polymarket_data.get("markets"):
+                store.save_polymarket_snapshots(code, polymarket_data)
+                tag = "Polymarket(个股)" if polymarket_data.get("scope") == "stock" else "Polymarket(宏观兜底)"
+                sources_list.append(tag)
+            if polymarket_data.get("errors"):
+                errors_list.extend(polymarket_data["errors"])
+        except Exception as exc:
+            errors_list.append(f"Polymarket: {exc}")
+
+    # Layer B: On-demand Reddit / TikTok social intelligence (triggered ONLY when explicitly requested)
+    social_intel: Optional[Dict[str, Any]] = None
+    if social_sources:
+        social_intel = fetch_social_intel_via_last30days(
+            code=code,
+            stock_name=stock_name,
+            market=market,
+            sources=social_sources,
+            depth=social_depth,
+            extra_keywords=pm_keywords,
+        )
+        if social_intel.get("reddit") or social_intel.get("tiktok"):
+            sources_list.append(f"Last30Days({','.join(social_sources)})")
+        if social_intel.get("errors"):
+            errors_list.extend(social_intel["errors"])
+
+    # Recent 10 bars OHLCV for pattern / K-line inspection
+    recent_bars = []
+    if df is not None and not df.empty:
+        for _, r in df.tail(10).iterrows():
+            recent_bars.append({
+                "date": str(r["date"]),
+                "open": round(float(r["open"]), 3),
+                "high": round(float(r["high"]), 3),
+                "low": round(float(r["low"]), 3),
+                "close": round(float(r["close"]), 3),
+                "pct_chg": round(float(r["pct_chg"]), 2),
+                "volume": round(float(r["volume"]), 1),
+            })
+
+    data_quality_issues: List[str] = []
+    if df is None or len(df) < 20:
+        data_quality_issues.append("daily_bars_insufficient")
+    if not bundle["realtime"]:
+        data_quality_issues.append("realtime_quote_fallback")
+
+    return {
+        "code": code,
+        "raw_code": raw_code,
+        "stock_name": stock_name,
+        "market": market,
+        "market_role": get_market_role(code),
+        "market_guidelines": get_market_guidelines(code),
+        "analysis_date": datetime.now().strftime("%Y-%m-%d"),
+        "market_phase_context": phase_ctx,
+        "latest_bar": latest_bar,
+        "prev_bar": prev_bar,
+        "volume_change_ratio": vol_change_ratio,
+        "recent_bars_10d": recent_bars,
+        "realtime": bundle["realtime"],
+        "fundamentals": bundle["fundamentals"],
+        "chip": bundle["chip"],
+        "capital_flow": bundle["capital_flow"],
+        "trend_analysis": trend_res.to_dict(),
+        "polymarket": polymarket_data,
+        "social_intel": social_intel,
+        "strategy": (
+            {
+                "name": strategy_spec.name,
+                "display_name": strategy_spec.display_name,
+                "category": strategy_spec.category,
+                "description": strategy_spec.description,
+                "instructions": strategy_spec.instructions,
+            }
+            if strategy_spec
+            else None
+        ),
+        "history": recent_history,
+        "sources": sources_list,
+        "errors": errors_list,
+        "data_quality_issues": data_quality_issues,
+    }
+
+
+def format_context_markdown(ctx: Dict[str, Any]) -> str:
+    """Format the structured analysis context into a readable Markdown prompt pack."""
+    rt = ctx.get("realtime") or {}
+    bar = ctx.get("latest_bar") or {}
+    trend = ctx.get("trend_analysis") or {}
+    qf = trend.get("quant_factors") or {}
+    phase = ctx.get("market_phase_context") or {}
+    currency = rt.get("currency") or "CNY"
+
+    lines = [
+        f"# 📈 {ctx['stock_name']} ({ctx['code']}) 量化与技术上下文",
+        f"- **市场**: {ctx['market_role']} (`{ctx['market']}`) | **币种**: {currency} | **数据源**: {', '.join(ctx.get('sources') or ['无'])}",
+        f"- **市场阶段**: `{phase.get('phase')}` ({phase.get('market_local_time')}) | **建议窗口**: {phase.get('suggested_action_window')} | **下次检查**: {phase.get('suggested_next_check')}",
+    ]
+    if phase.get("warnings"):
+        for w in phase["warnings"]:
+            lines.append(f"- ⚠️ {w}")
+
+    def _fmt_num(v: Any, digits: int = 2) -> str:
+        if v is None:
+            return "N/A"
+        try:
+            return f"{float(v):.{digits}f}"
+        except (TypeError, ValueError):
+            return str(v)
+
+    lines.extend([
+        "",
+        "## 1. 最新行情与估值",
+        f"| 指标 | 数值 | 指标 | 数值 |",
+        f"|------|------|------|------|",
+        f"| 最新收盘/现价 ({bar.get('date', 'N/A')}) | **{bar.get('close', 'N/A')} {currency}** ({bar.get('pct_chg', 'N/A')}%) | 60日涨跌幅 | {rt.get('change_60d', 'N/A')}% |",
+        f"| 开/高/低 | {bar.get('open', 'N/A')} / {bar.get('high', 'N/A')} / {bar.get('low', 'N/A')} | 较昨日量比 | {ctx.get('volume_change_ratio', 'N/A')}x |",
+        f"| PE (动态/TTM) | {_fmt_num(rt.get('pe_ratio'))} | PB | {_fmt_num(rt.get('pb_ratio'))} |",
+        f"| 换手率 | {rt.get('turnover_rate', 'N/A')}% | 实时量比 | {rt.get('volume_ratio', 'N/A')} |",
+        f"| 总市值 | {_fmt_amount(rt.get('total_mv'), currency)} | 行业 | {rt.get('industry') or rt.get('sector') or 'N/A'} |",
+    ])
+
+    lines.extend([
+        "",
+        "## 2. 趋势交易分析（100分技术评分体系）",
+        f"- **趋势状态**: {trend.get('trend_status')} | {trend.get('ma_alignment')} | 趋势强度: {trend.get('trend_strength')}/100",
+        f"- **均线与乖离**: MA5={trend.get('ma5')} ({trend.get('bias_ma5'):+.2f}%) | MA10={trend.get('ma10')} ({trend.get('bias_ma10'):+.2f}%) | MA20={trend.get('ma20')} ({trend.get('bias_ma20'):+.2f}%) | MA60={trend.get('ma60')}",
+        f"- **量能状态**: {trend.get('volume_status')} (5日量比 {trend.get('volume_ratio_5d')}) — {trend.get('volume_trend')}",
+        f"- **MACD(12,26,9)**: {trend.get('macd_status')} | DIF={trend.get('macd_dif')} DEA={trend.get('macd_dea')} BAR={trend.get('macd_bar')} | {trend.get('macd_signal')}",
+        f"- **RSI(Wilder)**: {trend.get('rsi_status')} | RSI6={trend.get('rsi_6')} RSI12={trend.get('rsi_12')} RSI24={trend.get('rsi_24')} | {trend.get('rsi_signal')}",
+        f"- **支撑 / 压力位**: 支撑={trend.get('support_levels')} | 20日压力={trend.get('resistance_levels')}",
+        f"- **系统量化评分**: **{trend.get('signal_score')}/100 ({trend.get('buy_signal')})** | 分项: `{trend.get('score_breakdown')}`",
+        "- **看多/支持理由**: " + ("；".join(trend.get("signal_reasons") or ["无"])),
+        "- **风险因素**: " + ("；".join(trend.get("risk_factors") or ["无"])),
+    ])
+
+    if qf:
+        lines.extend(["", "## 3. 多因子量化指标（14组机构因子）", format_quant_factors_summary(qf)])
+        if qf.get("factor_signals"):
+            lines.append("- **触发因子信号**: " + "；".join(qf["factor_signals"]))
+
+    # Fundamentals
+    fund = ctx.get("fundamentals") or {}
+    fin = fund.get("financial_report") or {}
+    div = fund.get("dividend") or {}
+    if any(v is not None for v in fin.values()) or any(v is not None for v in div.values()):
+        fin_cur = fin.get("currency") or currency
+        lines.extend([
+            "",
+            "## 4. 基本面与分红",
+            f"- 营收: {_fmt_amount(fin.get('revenue'), fin_cur)} (同比 {fin.get('revenue_growth_pct', 'N/A')}%) | 归母净利: {_fmt_amount(fin.get('net_profit_parent'), fin_cur)} (同比 {fin.get('earnings_growth_pct', 'N/A')}%)",
+            f"- 毛利率: {fin.get('gross_margin_pct', 'N/A')}% | ROE: {fin.get('roe_pct', 'N/A')}% | 经营现金流: {_fmt_amount(fin.get('operating_cash_flow'), fin_cur)}",
+            f"- TTM每股分红: {div.get('ttm_cash_dividend_per_share', 'N/A')} | 股息率: {div.get('ttm_dividend_yield_pct', 'N/A')}% | 分析师目标均价: {fin.get('analyst_target_mean', 'N/A')} ({fin.get('recommendation_key', 'N/A')})",
+        ])
+
+    # Chip & Capital Flow
+    chip = ctx.get("chip")
+    flow = ctx.get("capital_flow")
+    if chip or flow:
+        lines.extend(["", "## 5. 筹码与主力资金（A股）"])
+        if chip:
+            c90 = f"{chip['concentration_90'] * 100:.2f}%" if chip.get("concentration_90") is not None else "N/A"
+            c70 = f"{chip['concentration_70'] * 100:.2f}%" if chip.get("concentration_70") is not None else "N/A"
+            lines.append(
+                f"- **筹码分布** ({chip.get('date')}): 获利比例 **{chip['profit_ratio'] * 100:.1f}%** | 平均成本 {chip['avg_cost']} | 90%集中度 {c90} | 70%集中度 {c70} | 状态: {chip.get('chip_status')}"
+            )
+        if flow:
+            lines.append(
+                f"- **主力资金流** ({flow.get('date')}): 当日 {_fmt_amount(flow.get('main_net_inflow'), 'CNY')} | 5日累计 {_fmt_amount(flow.get('inflow_5d'), 'CNY')} | 10日累计 {_fmt_amount(flow.get('inflow_10d'), 'CNY')}"
+            )
+
+    # Polymarket Prediction Market Signals
+    pm = ctx.get("polymarket")
+    if pm and pm.get("enabled"):
+        scope_label = "个股直接盘口" if pm.get("scope") == "stock" else "无直接个股盘口，已自动附带宏观风向标参考"
+        lines.extend(["", f"## 6. 预测市场信号（Polymarket 赔率 · {scope_label}）"])
+        pm_markets = pm.get("markets") or []
+        if pm_markets:
+            lines.append("| 预测事件 | 核心概率（%） | 近期变动 | 较上次分析 | 截止日 |")
+            lines.append("|---------|-------------|---------|-----------|--------|")
+            for m in pm_markets:
+                outs = m.get("outcomes") or []
+                if not outs:
+                    continue
+                top = outs[0]
+                odds_parts = [f"{o['label']}: **{o['prob_pct']:.1f}%**" for o in outs[:2]]
+                odds_str = " / ".join(odds_parts)
+                deltas = []
+                if top.get("delta_1d_pts") is not None and abs(top["delta_1d_pts"]) >= 0.5:
+                    deltas.append(f"1日 {top['delta_1d_pts']:+.1f}pct")
+                if top.get("delta_1w_pts") is not None and abs(top["delta_1w_pts"]) >= 0.5:
+                    deltas.append(f"1周 {top['delta_1w_pts']:+.1f}pct")
+                if top.get("delta_1m_pts") is not None and abs(top["delta_1m_pts"]) >= 0.5:
+                    deltas.append(f"1月 {top['delta_1m_pts']:+.1f}pct")
+                delta_str = ", ".join(deltas) if deltas else "平稳"
+                if m.get("since_last_run_pts") is not None:
+                    prev_str = f"{m['since_last_run_pts']:+.1f}pct (上次 {m.get('prev_prob_pct')}%)"
+                else:
+                    prev_str = "首次记录"
+                prefix = f"[{m['macro_tag']}] " if m.get("macro_tag") else ""
+                lines.append(f"| {prefix}[{m['title']}]({m['url']}) | {odds_str} | {delta_str} | {prev_str} | {m.get('close_date', 'N/A')} |")
+            if pm.get("risk_flags"):
+                lines.append("")
+                lines.append("- **🚨 Polymarket 高风险赔率预警**:")
+                for rf in pm["risk_flags"]:
+                    lines.append(f"  - {rf['title']}（{rf['outcome']}）：{rf['reason']}")
+        else:
+            lines.append("- 暂未检索到活跃 Polymarket 盘口。")
+
+    # On-Demand Social Intelligence (Reddit / TikTok)
+    social = ctx.get("social_intel")
+    if social and social.get("enabled"):
+        st_info = social.get("stats") or {}
+        lines.extend([
+            "",
+            f"## 7. 跨平台社交舆情（{', '.join(social.get('sources_requested') or [])} · 深度={social.get('depth', 'default')}）",
+            f"- **覆盖统计**: Reddit {st_info.get('reddit_total', 0)} 帖（{st_info.get('reddit_upvotes', 0)} 赞） | TikTok {st_info.get('tiktok_total', 0)} 视频（{st_info.get('tiktok_views', 0)} 播放 / {st_info.get('tiktok_likes', 0)} 赞）",
+        ])
+        if social.get("reddit"):
+            lines.append("- **🟠 Reddit 热门讨论**:")
+            for r_it in social["reddit"][:5]:
+                lines.append(f"  - [{r_it['title']}]({r_it['url']})（r/{r_it['subreddit']}, {r_it['date']}, {r_it['upvotes']}赞/{r_it['comments']}评）")
+                for c in (r_it.get("top_comments") or [])[:1]:
+                    lines.append(f"    - 热评 u/{c['author']} ({c['score']}赞): {c['excerpt']}")
+        if social.get("tiktok"):
+            lines.append("- **🎵 TikTok 热门视频**:")
+            for t_it in social["tiktok"][:5]:
+                lines.append(f"  - [{t_it['title']}]({t_it['url']})（@{t_it['author']}, {t_it['date']}, {t_it['views']}播/{t_it['likes']}赞）")
+                for c in (t_it.get("top_comments") or [])[:1]:
+                    lines.append(f"    - 热评 @{c['author']} ({c['likes']}赞): {c['excerpt']}")
+        if social.get("errors"):
+            for err in social["errors"]:
+                lines.append(f"- ⚠️ {err}")
+
+    if ctx.get("strategy"):
+        st = ctx["strategy"]
+        lines.extend([
+            "",
+            f"## 8. 激活策略视角：{st['display_name']} (`{st['name']}`)",
+            st["instructions"],
+        ])
+
+    if ctx.get("history"):
+        lines.extend(["", "## 9. 历史分析对比"])
+        lines.append("| 时间 | 评分 | 建议 | 趋势判断 |")
+        lines.append("|------|------|------|----------|")
+        for h in ctx["history"]:
+            lines.append(
+                f"| {str(h.get('created_at', ''))[:16]} | {h.get('sentiment_score', 'N/A')} | {h.get('operation_advice', 'N/A')} | {h.get('trend_prediction', 'N/A')} |"
+            )
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# Guardrails & Validation
+# ============================================================
+
+def apply_decision_guardrails(payload: Dict[str, Any], phase_context: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], List[str]]:
+    """
+    Enforce ZhuLinsen/daily_stock_analysis guardrails on a Decision Dashboard payload:
+    1. Canonical 5-band score <-> action / decision_type alignment
+    2. Phase-aware non-intraday action safety (premarket / non_trading cannot advise immediate intraday trade)
+    3. Core degraded data confidence cap
+    4. Required field completeness check
+    """
+    adjustments: List[str] = []
+    score = payload.get("sentiment_score")
+    band = decision_band_for_score(score)
+    if band is not None:
+        if not payload.get("action"):
+            payload["action"] = band.action
+        if not payload.get("decision_type"):
+            payload["decision_type"] = band.decision_type
+        if not payload.get("operation_advice"):
+            payload["operation_advice"] = band.label_zh
+        # Check conflict without guardrail_reason
+        if (
+            payload.get("action") in ("hold", "watch")
+            and band.action in ("buy", "reduce", "sell")
+            and not str(payload.get("guardrail_reason") or "").strip()
+        ):
+            payload["guardrail_reason"] = f"评分({score})与最终动作({payload.get('action')})存在护栏降级，须谨慎确认。"
+            adjustments.append("guardrail_reason_filled")
+
+    dash = payload.setdefault("dashboard", {})
+    phase_dec = dash.setdefault("phase_decision", {})
+    if phase_context:
+        phase_dec.setdefault("phase_context", {"phase": phase_context.get("phase")})
+        phase = phase_context.get("phase")
+        if phase in ("premarket", "non_trading", "unknown"):
+            imm = str(phase_dec.get("immediate_action") or "")
+            if any(tok in imm for tok in ("立即买入", "马上买入", "立即卖出", "马上卖出", "立即加仓")):
+                phase_dec["immediate_action"] = "等待确认（非交易时段不支持即时盘中买卖）"
+                adjustments.append("non_intraday_action_adjusted")
+                if payload.get("confidence_level") == "高":
+                    payload["confidence_level"] = "中"
+                    adjustments.append("confidence_capped_non_intraday")
+
+    return payload, adjustments
+
+
+# ============================================================
+# Official Markdown Decision Dashboard Renderer
+# ============================================================
+
+def _signal_emoji(decision_type: str, score: Any) -> str:
+    if decision_type == "buy":
+        return "🟢"
+    if decision_type == "sell":
+        return "🔴"
+    try:
+        s = int(score)
+        if s >= 60:
+            return "🟢"
+        if s < 40:
+            return "🔴"
+    except Exception:
+        pass
+    return "🟡"
+
+
+def render_dashboard_markdown(
+    results: List[Dict[str, Any]],
+    history_by_code: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> str:
+    """Render one or more Decision Dashboard payloads in the official report_markdown.j2 format."""
+    history_by_code = history_by_code or {}
+    report_date = datetime.now().strftime("%Y-%m-%d")
+    report_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    buy_cnt = sum(1 for r in results if r.get("decision_type") == "buy")
+    hold_cnt = sum(1 for r in results if r.get("decision_type") == "hold")
+    sell_cnt = sum(1 for r in results if r.get("decision_type") == "sell")
+
+    lines = [
+        f"# 🎯 {report_date} 决策仪表盘",
+        "",
+        f"> 共分析 **{len(results)}** 只标的 | 🟢买入:{buy_cnt} 🟡观望/持有:{hold_cnt} 🔴卖出/减仓:{sell_cnt}",
+        "",
+        "## 📊 分析结果摘要",
+        "",
+    ]
+
+    for r in results:
+        emoji = _signal_emoji(r.get("decision_type", "hold"), r.get("sentiment_score"))
+        lines.append(
+            f"{emoji} **{r.get('stock_name', '')}({r.get('code', '')})**: {r.get('operation_advice', '观望')} | 评分 **{r.get('sentiment_score', 'N/A')}** | {r.get('trend_prediction', '震荡')} | 置信度:{r.get('confidence_level', '中')}"
+        )
+
+    lines.append("\n---")
+
+    for r in results:
+        code = r.get("code", "")
+        name = r.get("stock_name", code)
+        emoji = _signal_emoji(r.get("decision_type", "hold"), r.get("sentiment_score"))
+        dash = r.get("dashboard") or {}
+        intel = dash.get("intelligence") or {}
+        core = dash.get("core_conclusion") or {}
+        dp = dash.get("data_perspective") or {}
+        battle = dash.get("battle_plan") or {}
+        phase = dash.get("phase_decision") or {}
+        attr = dash.get("signal_attribution") or {}
+
+        lines.append(f"\n## {emoji} {name} ({code})")
+
+        # 1. Core Conclusion
+        lines.append("\n### 📌 核心结论")
+        lines.append(
+            f"**{core.get('signal_type') or (emoji + ' ' + str(r.get('operation_advice', '观望')))}** | {r.get('trend_prediction', '震荡')} | 评分 **{r.get('sentiment_score', 'N/A')}/100** | 置信度：**{r.get('confidence_level', '中')}**"
+        )
+        if r.get("guardrail_reason"):
+            lines.append(f"> 🛡️ **护栏说明**: {r['guardrail_reason']}")
+        lines.append(f"\n> **一句话决策**: {core.get('one_sentence') or r.get('analysis_summary', '')}")
+        lines.append(f"\n⏰ **时效性**: {core.get('time_sensitivity', '不急')}")
+
+        pos_adv = core.get("position_advice") or {}
+        if pos_adv:
+            lines.extend([
+                "",
+                "| 持仓状态 | 操作建议 |",
+                "|---------|---------|",
+                f"| 🆕 **空仓者** | {pos_adv.get('no_position', r.get('operation_advice', '观望'))} |",
+                f"| 💼 **持仓者** | {pos_adv.get('has_position', '继续观察')} |",
+            ])
+
+        # 2. Intelligence
+        if intel:
+            lines.append("\n### 📰 重要信息速览")
+            if intel.get("sentiment_summary"):
+                lines.append(f"- **💭 舆情情绪**: {intel['sentiment_summary']}")
+            if intel.get("earnings_outlook"):
+                lines.append(f"- **📊 业绩预期**: {intel['earnings_outlook']}")
+            if intel.get("latest_news"):
+                lines.append(f"- **📢 最新动态**: {intel['latest_news']}")
+            if intel.get("polymarket_signals"):
+                lines.append("\n**📊 Polymarket 赔率信号**:")
+                for ps in intel["polymarket_signals"]:
+                    if isinstance(ps, dict):
+                        chg = f"（{ps['change']}）" if ps.get("change") else ""
+                        imp = f" → {ps['impact']}" if ps.get("impact") else ""
+                        lines.append(f"- **{ps.get('market', '')}**: {ps.get('odds', '')}{chg}{imp}")
+                    else:
+                        lines.append(f"- {ps}")
+            if intel.get("social_pulse"):
+                lines.append(f"\n- **🗣️ 社区情绪（Reddit / TikTok）**: {intel['social_pulse']}")
+            if intel.get("risk_alerts"):
+                lines.append("\n**🚨 风险警报**:")
+                for a in intel["risk_alerts"]:
+                    lines.append(f"- {a}")
+            if intel.get("positive_catalysts"):
+                lines.append("\n**✨ 利好催化**:")
+                for c in intel["positive_catalysts"]:
+                    lines.append(f"- {c}")
+
+        # 3. Data Perspective
+        if dp:
+            lines.append("\n### 📊 数据透视")
+            tr = dp.get("trend_status") or {}
+            if tr:
+                bull_txt = "✅ 是" if tr.get("is_bullish") else "❌ 否"
+                lines.append(
+                    f"**均线排列**: {tr.get('ma_alignment', 'N/A')} | **多头排列**: {bull_txt} | **趋势强度**: {tr.get('trend_score', 'N/A')}/100"
+                )
+            pp = dp.get("price_position") or {}
+            if pp:
+                lines.extend([
+                    "",
+                    "| 价格指标 | 数值 |",
+                    "|---------|------|",
+                    f"| 当前价格 | {pp.get('current_price', 'N/A')} |",
+                    f"| MA5 / MA10 / MA20 | {pp.get('ma5', 'N/A')} / {pp.get('ma10', 'N/A')} / {pp.get('ma20', 'N/A')} |",
+                    f"| 乖离率 (MA5) | {pp.get('bias_ma5', 'N/A')}% ({pp.get('bias_status', 'N/A')}) |",
+                    f"| 关键支撑位 | {pp.get('support_level', 'N/A')} |",
+                    f"| 关键压力位 | {pp.get('resistance_level', 'N/A')} |",
+                ])
+            vol = dp.get("volume_analysis") or {}
+            if vol:
+                lines.append(
+                    f"\n**量能分析**: 量比 {vol.get('volume_ratio', 'N/A')} ({vol.get('volume_status', 'N/A')}) | 换手率 {vol.get('turnover_rate', 'N/A')}%"
+                )
+                if vol.get("volume_meaning"):
+                    lines.append(f"💡 *{vol['volume_meaning']}*")
+            chip = dp.get("chip_structure") or {}
+            if chip:
+                lines.append(
+                    f"\n**筹码结构**: 获利比例 {chip.get('profit_ratio', 'N/A')} | 平均成本 {chip.get('avg_cost', 'N/A')} | 集中度 {chip.get('concentration', 'N/A')} | 健康度: {chip.get('chip_health', 'N/A')}"
+                )
+
+        # 4. Phase Decision
+        if phase:
+            lines.extend([
+                "\n### 🛡️ 市场阶段决策",
+                "",
+                "| 行动窗口 | 即时动作 | 下次检查点 |",
+                "|---------|---------|---------|",
+                f"| {phase.get('action_window', 'N/A')} | {phase.get('immediate_action', 'N/A')} | {phase.get('next_check_time', 'N/A')} |",
+            ])
+            if phase.get("watch_conditions"):
+                lines.append("\n**观察条件**:")
+                for w in phase["watch_conditions"]:
+                    lines.append(f"- {w}")
+            if phase.get("confidence_reason"):
+                lines.append(f"\n**置信度理由**: {phase['confidence_reason']}")
+            if phase.get("data_limitations"):
+                lines.append("\n**数据限制**:")
+                for d in phase["data_limitations"]:
+                    lines.append(f"- {d}")
+
+        # 5. Signal Attribution
+        if attr:
+            lines.extend([
+                "\n### 🎯 信号归因",
+                f"- 📈 技术指标: {attr.get('technical_indicators', 'N/A')}% | 📰 新闻舆情: {attr.get('news_sentiment', 'N/A')}% | 💼 基本面: {attr.get('fundamentals', 'N/A')}% | 🌐 市场环境: {attr.get('market_conditions', 'N/A')}%",
+                f"- 🟢 **最强看多信号**: {attr.get('strongest_bullish_signal', 'N/A')}",
+                f"- 🔴 **最强看空信号**: {attr.get('strongest_bearish_signal', 'N/A')}",
+            ])
+
+        # 6. Battle Plan
+        if battle:
+            lines.append("\n### 🎯 作战计划")
+            sp = battle.get("sniper_points") or {}
+            if sp:
+                lines.extend([
+                    "",
+                    "| 关键点位 | 价格与逻辑 |",
+                    "|---------|-----------|",
+                    f"| 🎯 理想买入点 | {sp.get('ideal_buy', 'N/A')} |",
+                    f"| 🔵 次优买入点 | {sp.get('secondary_buy', 'N/A')} |",
+                    f"| 🛑 止损位 | {sp.get('stop_loss', 'N/A')} |",
+                    f"| 🎊 目标止盈位 | {sp.get('take_profit', 'N/A')} |",
+                ])
+            ps = battle.get("position_strategy") or {}
+            if ps:
+                lines.append(f"\n**💰 建议仓位**: {ps.get('suggested_position', 'N/A')}")
+                lines.append(f"- **建仓节奏**: {ps.get('entry_plan', 'N/A')}")
+                lines.append(f"- **风控纪律**: {ps.get('risk_control', 'N/A')}")
+            cl = battle.get("action_checklist") or []
+            if cl:
+                lines.append("\n**✅ 操作检查清单**:")
+                for item in cl:
+                    lines.append(f"- {item}")
+
+        # 7. History comparison
+        hist = history_by_code.get(code) or []
+        if hist:
+            lines.extend([
+                "\n### 📜 历史分析对比",
+                "| 时间 | 评分 | 操作建议 | 趋势判断 |",
+                "|------|------|----------|----------|",
+            ])
+            for h in hist:
+                lines.append(
+                    f"| {str(h.get('created_at', ''))[:16]} | {h.get('sentiment_score', 'N/A')} | {h.get('operation_advice', 'N/A')} | {h.get('trend_prediction', 'N/A')} |"
+                )
+
+        if r.get("data_sources"):
+            lines.append(f"\n*📋 数据来源：{r['data_sources']}*")
+        lines.append("\n---")
+
+    lines.append(f"\n*生成时间：{report_ts} | 免责声明：本报告仅供学习研究参考，不构成投资建议。*")
+    return "\n".join(lines)

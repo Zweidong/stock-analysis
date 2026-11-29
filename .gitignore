@@ -1,0 +1,35 @@
+# Secrets & local environment configuration (NEVER commit!)
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Local stateful data & generated personal reports
+data/*.db
+data/*.db-*
+data/*.sqlite*
+reports/*.md
+reports/*.html
+reports/*.json
+!data/.gitkeep
+!reports/.gitkeep
+
+# Logs, archives & OS junk
+*.log
+*.zip
+.DS_Store
+Thumbs.db
