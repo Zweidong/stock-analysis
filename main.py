@@ -32,6 +32,7 @@ from src.decision_engine import (
     build_analysis_context,
     format_context_markdown,
     render_dashboard_markdown,
+    render_mobile_summary_markdown,
 )
 from src.intel_fetcher import fetch_macro_polymarket_signals
 from src.market_context import normalize_stock_code
@@ -89,15 +90,36 @@ def cmd_render(args: argparse.Namespace) -> int:
         if code:
             history_by_code[code] = store.get_recent(code, limit=5)
         if args.save and code:
-            store.save_result(item, strategy_name=args.strategy or "default")
+            effective_strategy = (
+                args.strategy
+                if (args.strategy and args.strategy.strip().lower() not in ("auto", "default"))
+                else (item.get("strategy_name") or args.strategy or "default")
+            )
+            store.save_result(item, strategy_name=str(effective_strategy))
         processed.append(item)
 
-    md = render_dashboard_markdown(processed, history_by_code=history_by_code)
+    full_md = render_dashboard_markdown(processed, history_by_code=history_by_code)
+    mobile_md = render_mobile_summary_markdown(processed, history_by_code=history_by_code)
+
     if args.out:
-        Path(args.out).write_text(md, encoding="utf-8")
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(mobile_md if args.mode == "mobile" else full_md, encoding="utf-8")
         print(f"Report saved to {args.out}")
-    else:
-        print(md)
+
+    if args.mobile_out:
+        Path(args.mobile_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.mobile_out).write_text(mobile_md, encoding="utf-8")
+        print(f"Mobile summary saved to {args.mobile_out}")
+
+    if not args.out and not args.mobile_out:
+        if args.mode == "mobile":
+            print(mobile_md)
+        elif args.mode == "both":
+            print(mobile_md)
+            print("\n" + "=" * 60 + "\n")
+            print(full_md)
+        else:
+            print(full_md)
     return 0
 
 
@@ -148,10 +170,73 @@ def cmd_market_review(args: argparse.Namespace) -> int:
 def cmd_strategies(_: argparse.Namespace) -> int:
     specs = load_all_strategies()
     print(f"共加载 {len(specs)} 个内置交易策略：\n")
-    print("| 策略ID | 名称 | 分类 | 简介 |")
-    print("|--------|------|------|------|")
+    print("| 策略ID | 名称 | 分类 | 适用状态 | 简介 |")
+    print("|--------|------|------|----------|------|")
     for s in specs.values():
-        print(f"| `{s.name}` | {s.display_name} | {s.category} | {s.description} |")
+        regimes = ",".join(s.market_regimes) if s.market_regimes else "all"
+        print(f"| `{s.name}` | {s.display_name} | {s.category} | {regimes} | {s.description} |")
+    return 0
+
+
+def cmd_match(args: argparse.Namespace) -> int:
+    codes = []
+    for raw in args.codes:
+        codes.extend([c.strip() for c in raw.split(",") if c.strip()])
+
+    pm_keywords = [k.strip() for k in (args.pm_keywords or "").split(",") if k.strip()] or None
+    social_sources = [s.strip().lower() for s in (args.social or "").split(",") if s.strip()] or None
+
+    results = []
+    for i, code in enumerate(codes):
+        ctx = build_analysis_context(
+            code,
+            strategy_name="auto",
+            days=args.days,
+            bias_threshold=args.bias_threshold,
+            include_polymarket=not args.no_polymarket,
+            pm_keywords=pm_keywords,
+            social_sources=social_sources,
+            social_depth=args.social_depth,
+        )
+        routing_dict = ctx.get("strategy_routing") or {}
+        if args.json:
+            results.append({
+                "code": ctx["code"],
+                "stock_name": ctx["stock_name"],
+                "market": ctx["market"],
+                "selected_strategy": ctx.get("strategy"),
+                "strategy_routing": routing_dict,
+            })
+        else:
+            if i > 0:
+                print("\n" + "=" * 60 + "\n")
+            # Re-format nicely from routing_dict
+            lines = [
+                f"# 🧭 {ctx['stock_name']} ({ctx['code']}) 最优交易策略自动匹配结果",
+                f"- **识别市场状态**: `{routing_dict.get('detected_regime')}`（{routing_dict.get('detected_regime_zh')}）",
+                f"- **匹配结论**: {routing_dict.get('summary')}",
+                "",
+                f"## 🏆 策略适配度排名（Top {min(args.top, len(routing_dict.get('top_candidates') or []))}）",
+                "| 排名 | 策略ID | 策略名称 | 分类 | 适配度 | 置信度 | 核心匹配依据 |",
+                "|------|--------|----------|------|--------|--------|--------------|",
+            ]
+            primary_name = (routing_dict.get("primary") or {}).get("name")
+            for idx, c in enumerate((routing_dict.get("top_candidates") or [])[: args.top], start=1):
+                badge = "⭐ " if c.get("name") == primary_name else ""
+                r_txt = "；".join((c.get("reasons") or [])[:2]) or "常规适配"
+                lines.append(
+                    f"| {idx} | `{c['name']}` | {badge}{c['display_name']} | {c.get('category_zh', c.get('category', ''))} | **{c['fit_score']}** | {c.get('confidence', '中')} | {r_txt} |"
+                )
+            sec = routing_dict.get("secondary")
+            if sec:
+                lines.append(
+                    f"\n- **🔗 推荐辅助交叉验证策略**: `{sec['name']}`（{sec['display_name']}，分类：{sec.get('category_zh', sec.get('category', ''))}，适配度 {sec['fit_score']}/100）"
+                )
+            print("\n".join(lines))
+
+    if args.json:
+        out_obj = results[0] if len(results) == 1 else results
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -198,7 +283,12 @@ def main() -> int:
 
     p_ctx = sub.add_parser("context", help="Fetch data & compute full technical/quant analysis context")
     p_ctx.add_argument("codes", nargs="+", help="Stock codes (e.g. 600519 hk00700 AAPL 2330.TW)")
-    p_ctx.add_argument("--strategy", "-s", default=None, help="Optional strategy name or Chinese alias")
+    p_ctx.add_argument(
+        "--strategy",
+        "-s",
+        default="auto",
+        help="Strategy selection: 'auto' (default, auto-match optimal from 20 strategies), 'none' (disable), or strategy name/Chinese alias",
+    )
     p_ctx.add_argument("--days", type=int, default=120, help="K-line history length (default: 120)")
     p_ctx.add_argument("--bias-threshold", type=float, default=5.0, help="MA5 bias threshold %% (default: 5.0)")
     p_ctx.add_argument("--no-polymarket", action="store_true", help="Disable default Polymarket odds lookup")
@@ -211,8 +301,10 @@ def main() -> int:
     p_ren = sub.add_parser("render", help="Validate guardrails & render Decision Dashboard Markdown")
     p_ren.add_argument("json_file", help="Path to Decision Dashboard JSON")
     p_ren.add_argument("--save", action="store_true", help="Persist result to SQLite history")
-    p_ren.add_argument("--strategy", default="default", help="Strategy tag when saving to history")
-    p_ren.add_argument("--out", "-o", default=None, help="Output Markdown path")
+    p_ren.add_argument("--strategy", default=None, help="Strategy tag when saving to history (auto-reads strategy_name from JSON if omitted)")
+    p_ren.add_argument("--out", "-o", default=None, help="Output Markdown path (full report by default, or mobile if --mode mobile)")
+    p_ren.add_argument("--mobile-out", "-m", default=None, help="Optional output path for Layer-2 AI mobile summary Markdown (e.g. reports/NVDA_YYYY-MM-DD_mobile.md)")
+    p_ren.add_argument("--mode", default="full", choices=["full", "mobile", "both"], help="Render mode: 'full' (default archive style), 'mobile' (AI mobile summary), or 'both'")
     p_ren.set_defaults(func=cmd_render)
 
     p_mkt = sub.add_parser("market-review", help="Fetch market indices & sectors for 大盘复盘")
@@ -223,6 +315,18 @@ def main() -> int:
 
     p_str = sub.add_parser("strategies", help="List all 20 built-in trading strategies")
     p_str.set_defaults(func=cmd_strategies)
+
+    p_mat = sub.add_parser("match", help="Auto-match optimal trading strategy rankings for given stock code(s)")
+    p_mat.add_argument("codes", nargs="+", help="Stock codes (e.g. 600519 hk00700 NVDA)")
+    p_mat.add_argument("--top", type=int, default=5, help="Show top N candidate strategies (default: 5)")
+    p_mat.add_argument("--days", type=int, default=120, help="K-line history length (default: 120)")
+    p_mat.add_argument("--bias-threshold", type=float, default=5.0, help="MA5 bias threshold %% (default: 5.0)")
+    p_mat.add_argument("--no-polymarket", action="store_true", help="Disable default Polymarket odds lookup")
+    p_mat.add_argument("--pm-keywords", default=None, help="Extra comma-separated Polymarket keywords")
+    p_mat.add_argument("--social", default=None, help="On-demand social sources via last30days")
+    p_mat.add_argument("--social-depth", default="default", choices=["quick", "default"])
+    p_mat.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_mat.set_defaults(func=cmd_match)
 
     p_his = sub.add_parser("history", help="Query historical analysis records")
     p_his.add_argument("code", help="Stock code")

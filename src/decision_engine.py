@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.data_fetcher import fetch_stock_bundle
+from src.data_fetcher import fetch_market_benchmark_snapshot, fetch_stock_bundle
 from src.intel_fetcher import (
     fetch_polymarket_signals,
     fetch_social_intel_via_last30days,
@@ -28,7 +29,8 @@ from src.stock_analyzer import (
     decision_band_for_score,
 )
 from src.storage import HistoryStore
-from src.strategy_loader import resolve_strategy
+from src.strategy_loader import load_all_strategies, resolve_strategy
+from src.strategy_router import CATEGORY_LABELS_ZH, match_optimal_strategies
 
 
 CORE_TRADING_DISCIPLINE_ZH = """## 核心交易纪律基线（必须严格遵守）
@@ -76,7 +78,7 @@ def _fmt_amount(val: Optional[float], currency: str = "CNY") -> str:
 
 def build_analysis_context(
     raw_code: str,
-    strategy_name: Optional[str] = None,
+    strategy_name: Optional[str] = "auto",
     days: int = 120,
     bias_threshold: float = 5.0,
     include_polymarket: bool = True,
@@ -123,7 +125,6 @@ def build_analysis_context(
                 vol_change_ratio = round(float(row["volume"]) / float(p_row["volume"]), 2)
 
     phase_ctx = get_market_phase_context(market, latest_bar.get("date"))
-    strategy_spec = resolve_strategy(strategy_name) if strategy_name else None
     store = HistoryStore()
     recent_history = store.get_recent(code, limit=5)
 
@@ -200,6 +201,109 @@ def build_analysis_context(
     if not bundle["realtime"]:
         data_quality_issues.append("realtime_quote_fallback")
 
+    trend_dict = trend_res.to_dict()
+
+    # Strategy Selection: Auto-match optimal strategy (default) | Manual override | Disabled
+    raw_strat = (strategy_name if strategy_name is not None else "auto").strip()
+    raw_strat_lower = raw_strat.lower()
+    strategy_spec = None
+    routing_dict: Optional[Dict[str, Any]] = None
+    strategy_payload: Optional[Dict[str, Any]] = None
+
+    if raw_strat_lower not in ("none", "off", "disable", "disabled"):
+        all_specs = load_all_strategies()
+        is_auto = raw_strat_lower in ("", "auto")
+        routing = match_optimal_strategies(
+            df=df,
+            trend_dict=trend_dict,
+            quant_dict=trend_dict.get("quant_factors"),
+            realtime=bundle["realtime"],
+            fundamentals=bundle["fundamentals"],
+            chip=bundle["chip"],
+            capital_flow=bundle["capital_flow"],
+            polymarket=polymarket_data,
+            social_intel=social_intel,
+            top_k=20,
+            mode="auto" if is_auto else "manual",
+        )
+        routing_dict = routing.to_dict()
+
+        if is_auto:
+            if routing.primary is not None:
+                strategy_spec = all_specs.get(routing.primary.name)
+            if strategy_spec is not None and routing.primary is not None:
+                sec_spec = all_specs.get(routing.secondary.name) if routing.secondary else None
+                strategy_payload = {
+                    "name": strategy_spec.name,
+                    "display_name": strategy_spec.display_name,
+                    "category": strategy_spec.category,
+                    "description": strategy_spec.description,
+                    "instructions": strategy_spec.instructions,
+                    "selection_mode": "auto",
+                    "fit_score": round(routing.primary.fit_score, 1),
+                    "confidence": routing.primary.confidence,
+                    "matched_reasons": list(routing.primary.reasons),
+                    "detected_regime": routing.detected_regime,
+                    "detected_regime_zh": routing.detected_regime_zh,
+                    "fallback_used": routing.fallback_used,
+                    "secondary_strategy": (
+                        {
+                            "name": sec_spec.name,
+                            "display_name": sec_spec.display_name,
+                            "category": sec_spec.category,
+                            "fit_score": round(routing.secondary.fit_score, 1),
+                            "reasons": list(routing.secondary.reasons),
+                        }
+                        if (sec_spec is not None and routing.secondary is not None)
+                        else None
+                    ),
+                }
+        else:
+            strategy_spec = resolve_strategy(raw_strat)
+            if strategy_spec is not None:
+                manual_cand = next((c for c in routing.all_candidates if c.name == strategy_spec.name), None)
+                strategy_payload = {
+                    "name": strategy_spec.name,
+                    "display_name": strategy_spec.display_name,
+                    "category": strategy_spec.category,
+                    "description": strategy_spec.description,
+                    "instructions": strategy_spec.instructions,
+                    "selection_mode": "manual",
+                    "fit_score": round(manual_cand.fit_score, 1) if manual_cand else None,
+                    "confidence": manual_cand.confidence if manual_cand else None,
+                    "matched_reasons": list(manual_cand.reasons) if manual_cand else [],
+                    "detected_regime": routing.detected_regime,
+                    "detected_regime_zh": routing.detected_regime_zh,
+                    "fallback_used": False,
+                    "secondary_strategy": None,
+                }
+
+    market_benchmark: List[Dict[str, Any]] = []
+    try:
+        market_benchmark = fetch_market_benchmark_snapshot(market)
+    except Exception:
+        market_benchmark = []
+
+    anomaly_flags: List[str] = []
+    try:
+        pct_val = latest_bar.get("pct_chg")
+        if pct_val is not None and abs(float(pct_val)) >= 4.0:
+            anomaly_flags.append(f"个股单日异动({float(pct_val):+.2f}%)")
+    except (TypeError, ValueError):
+        pass
+    try:
+        if vol_change_ratio is not None and float(vol_change_ratio) >= 1.8:
+            anomaly_flags.append(f"成交显著放量({float(vol_change_ratio):.2f}x)")
+    except (TypeError, ValueError):
+        pass
+    for idx_item in market_benchmark:
+        try:
+            ipct = float(idx_item.get("change_pct", 0.0))
+            if abs(ipct) >= 2.0:
+                anomaly_flags.append(f"{idx_item['name']}大幅异动({ipct:+.2f}%)")
+        except (TypeError, ValueError):
+            pass
+
     return {
         "code": code,
         "raw_code": raw_code,
@@ -209,6 +313,8 @@ def build_analysis_context(
         "market_guidelines": get_market_guidelines(code),
         "analysis_date": datetime.now().strftime("%Y-%m-%d"),
         "market_phase_context": phase_ctx,
+        "market_benchmark": market_benchmark,
+        "anomaly_flags": anomaly_flags,
         "latest_bar": latest_bar,
         "prev_bar": prev_bar,
         "volume_change_ratio": vol_change_ratio,
@@ -217,20 +323,11 @@ def build_analysis_context(
         "fundamentals": bundle["fundamentals"],
         "chip": bundle["chip"],
         "capital_flow": bundle["capital_flow"],
-        "trend_analysis": trend_res.to_dict(),
+        "trend_analysis": trend_dict,
         "polymarket": polymarket_data,
         "social_intel": social_intel,
-        "strategy": (
-            {
-                "name": strategy_spec.name,
-                "display_name": strategy_spec.display_name,
-                "category": strategy_spec.category,
-                "description": strategy_spec.description,
-                "instructions": strategy_spec.instructions,
-            }
-            if strategy_spec
-            else None
-        ),
+        "strategy": strategy_payload,
+        "strategy_routing": routing_dict,
         "history": recent_history,
         "sources": sources_list,
         "errors": errors_list,
@@ -255,6 +352,15 @@ def format_context_markdown(ctx: Dict[str, Any]) -> str:
     if phase.get("warnings"):
         for w in phase["warnings"]:
             lines.append(f"- ⚠️ {w}")
+    benchmarks = ctx.get("market_benchmark") or []
+    if benchmarks:
+        bm_str = " | ".join(f"{b['name']} {b['current']} ({b['change_pct']:+.2f}%)" for b in benchmarks)
+        lines.append(f"- **当日大盘基准**: {bm_str}")
+    anomalies = ctx.get("anomaly_flags") or []
+    if anomalies:
+        lines.append(
+            f"- 🚨 **显著异动必查提示**: {'、'.join(anomalies)} — 综合报告前必须联网追查【最新交易日大盘/重磅政策催化（如国常会/央行/国家队/监管）+ 个股异动归因 + 板块联动】！"
+        )
 
     def _fmt_num(v: Any, digits: int = 2) -> str:
         if v is None:
@@ -390,11 +496,41 @@ def format_context_markdown(ctx: Dict[str, Any]) -> str:
 
     if ctx.get("strategy"):
         st = ctx["strategy"]
+        routing = ctx.get("strategy_routing") or {}
+        mode_tag = "🤖 自动匹配最优策略" if st.get("selection_mode") == "auto" else "🎯 手动指定策略"
         lines.extend([
             "",
-            f"## 8. 激活策略视角：{st['display_name']} (`{st['name']}`)",
-            st["instructions"],
+            f"## 8. 激活策略视角（{mode_tag}）：{st['display_name']} (`{st['name']}`)",
         ])
+        if st.get("detected_regime_zh") or st.get("fit_score") is not None:
+            fit_txt = f"适配度 **{st['fit_score']}/100**（置信度：{st.get('confidence', '中')}）" if st.get("fit_score") is not None else ""
+            reg_txt = f"市场状态：**{st['detected_regime_zh']}** (`{st.get('detected_regime')}`)" if st.get("detected_regime_zh") else ""
+            meta_line = " | ".join(p for p in (reg_txt, fit_txt) if p)
+            if meta_line:
+                lines.append(f"- {meta_line}")
+        if st.get("matched_reasons"):
+            lines.append("- **匹配依据**: " + "；".join(st["matched_reasons"]))
+        if st.get("secondary_strategy"):
+            sec = st["secondary_strategy"]
+            sec_cat = CATEGORY_LABELS_ZH.get(sec.get("category", ""), sec.get("category", ""))
+            lines.append(
+                f"- **辅助交叉验证视角**: {sec['display_name']} (`{sec['name']}`, {sec_cat}, 适配度 {sec['fit_score']}/100)"
+            )
+        top_cands = routing.get("top_candidates") or []
+        if top_cands:
+            lines.extend([
+                "",
+                "### 🧭 策略适配度 Top 候选对比",
+                "| 排名 | 策略ID | 名称 | 分类 | 适配度 | 匹配依据 |",
+                "|------|--------|------|------|--------|----------|",
+            ])
+            for idx, cand in enumerate(top_cands[:3], start=1):
+                mark = "⭐ " if cand["name"] == st["name"] else ""
+                r_txt = "；".join((cand.get("reasons") or [])[:2]) or "常规适配"
+                lines.append(
+                    f"| {idx} | `{cand['name']}` | {mark}{cand['display_name']} | {cand.get('category_zh', cand.get('category', ''))} | {cand['fit_score']} | {r_txt} |"
+                )
+        lines.extend(["", st["instructions"]])
 
     if ctx.get("history"):
         lines.extend(["", "## 9. 历史分析对比"])
@@ -525,6 +661,14 @@ def render_dashboard_markdown(
         lines.append(
             f"**{core.get('signal_type') or (emoji + ' ' + str(r.get('operation_advice', '观望')))}** | {r.get('trend_prediction', '震荡')} | 评分 **{r.get('sentiment_score', 'N/A')}/100** | 置信度：**{r.get('confidence_level', '中')}**"
         )
+        strat_label = r.get("strategy_display_name") or r.get("strategy_name")
+        if strat_label:
+            strat_id = r.get("strategy_name")
+            strat_fit = r.get("strategy_fit_score")
+            strat_txt = f"{strat_label} (`{strat_id}`)" if (strat_id and strat_label != strat_id) else f"`{strat_label}`"
+            if strat_fit is not None:
+                strat_txt += f" · 适配度 {strat_fit}/100"
+            lines.append(f"- 🧭 **匹配交易策略**: {strat_txt}")
         if r.get("guardrail_reason"):
             lines.append(f"> 🛡️ **护栏说明**: {r['guardrail_reason']}")
         lines.append(f"\n> **一句话决策**: {core.get('one_sentence') or r.get('analysis_summary', '')}")
@@ -656,6 +800,18 @@ def render_dashboard_markdown(
                 lines.append("\n**✅ 操作检查清单**:")
                 for item in cl:
                     lines.append(f"- {item}")
+            se = battle.get("strategy_execution") or r.get("strategy_execution")
+            if isinstance(se, dict) and se:
+                strat_title = r.get("strategy_display_name") or r.get("strategy_name") or "当前策略"
+                lines.append(f"\n**📋 策略执行方案（{strat_title}）**:")
+                if se.get("logic"):
+                    lines.append(f"- **核心逻辑**: {se['logic']}")
+                if se.get("scenario_strong"):
+                    lines.append(f"- **强势/高开预案**: {se['scenario_strong']}")
+                if se.get("scenario_trigger"):
+                    lines.append(f"- **回踩/触发执行**: {se['scenario_trigger']}")
+                if se.get("invalidation"):
+                    lines.append(f"- **策略失效与止损**: {se['invalidation']}")
 
         # 7. History comparison
         hist = history_by_code.get(code) or []
@@ -675,4 +831,349 @@ def render_dashboard_markdown(
         lines.append("\n---")
 
     lines.append(f"\n*生成时间：{report_ts} | 免责声明：本报告仅供学习研究参考，不构成投资建议。*")
+    return "\n".join(lines)
+
+
+# ============================================================
+# Layer 2: AI Mobile Summary / Digest Renderer (WeCom & Mobile Friendly)
+# Keeps full render_dashboard_markdown() 100% unchanged.
+# ============================================================
+
+def _extract_pm_sort_key(item: Any) -> Tuple[int, int, float, float]:
+    """Rank Polymarket signals so high-risk (>=50%) and sharp movers (>=15pct) surface first."""
+    text = (
+        f"{item.get('odds', '')} {item.get('change', '')}"
+        if isinstance(item, dict)
+        else str(item)
+    )
+    pcts = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", text)]
+    deltas = [abs(float(x)) for x in re.findall(r"[+-]?\s*(\d+(?:\.\d+)?)\s*pct", text, flags=re.I)]
+    max_prob = max(pcts) if pcts else 0.0
+    max_delta = max(deltas) if deltas else 0.0
+    return (1 if max_delta >= 15.0 else 0, 1 if max_prob >= 50.0 else 0, max_delta, max_prob)
+
+
+def _trim_text(text: Any, max_len: int = 110) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1].rstrip("，。；、,.; ") + "…"
+
+
+def _format_compact_history(current_score: Any, current_advice: str, hist_rows: List[Dict[str, Any]]) -> str:
+    if not hist_rows:
+        return ""
+    prior_scores = []
+    for h in reversed(hist_rows[:3]):
+        sc = h.get("sentiment_score")
+        if sc is not None:
+            prior_scores.append(sc)
+    if not prior_scores:
+        return ""
+    chain = [str(s) for s in prior_scores]
+    delta_txt = ""
+    try:
+        cur_i = int(current_score)
+        prev_i = int(prior_scores[-1])
+        chain.append(str(cur_i))
+        diff = cur_i - prev_i
+        if diff > 0:
+            delta_txt = f"较上次 +{diff}分"
+        elif diff < 0:
+            delta_txt = f"较上次 {diff}分"
+        else:
+            delta_txt = "较上次 持平"
+    except Exception:
+        if current_score is not None:
+            chain.append(str(current_score))
+    tail = f"（{current_advice}" + (f"，{delta_txt}" if delta_txt else "") + "）"
+    return " → ".join(chain) + tail
+
+
+def _distill_mobile_summary(r: Dict[str, Any]) -> Dict[str, Any]:
+    """Build mobile summary dict: prefer explicit AI-written `ai_mobile_summary`, else auto-distill Layer 1."""
+    explicit = r.get("ai_mobile_summary")
+    dash = r.get("dashboard") or {}
+    core = dash.get("core_conclusion") or {}
+    intel = dash.get("intelligence") or {}
+    dp = dash.get("data_perspective") or {}
+    battle = dash.get("battle_plan") or {}
+    phase = dash.get("phase_decision") or {}
+
+    if isinstance(explicit, dict) and explicit:
+        out = dict(explicit)
+    else:
+        out = {}
+
+    if not out.get("headline"):
+        out["headline"] = core.get("one_sentence") or r.get("analysis_summary") or r.get("trend_prediction") or "暂无摘要"
+
+    if not out.get("news_summary"):
+        news_parts: List[str] = []
+        if out.get("macro_headline"):
+            news_parts.append(str(out["macro_headline"]).strip().rstrip("。"))
+        if intel.get("latest_news"):
+            news_parts.append(_trim_text(intel["latest_news"], 110).rstrip("。"))
+        if intel.get("earnings_outlook") and len(news_parts) < 2:
+            news_parts.append(_trim_text(intel["earnings_outlook"], 95).rstrip("。"))
+        if news_parts:
+            out["news_summary"] = "；".join(news_parts) + "。"
+
+    if not out.get("positive_one_liner"):
+        bulls = out.get("bull_points") or list(intel.get("positive_catalysts") or [])[:2]
+        if bulls:
+            out["positive_one_liner"] = _trim_text("；".join(str(x).strip().rstrip("。；") for x in bulls[:2]), 110)
+
+    if not out.get("risk_one_liner"):
+        bears = out.get("bear_points") or list(intel.get("risk_alerts") or [])[:2]
+        if bears:
+            out["risk_one_liner"] = _trim_text("；".join(str(x).strip().rstrip("。；") for x in bears[:2]), 110)
+
+    if "polymarket_top" not in out:
+        raw_pm = list(intel.get("polymarket_signals") or [])
+        ranked_pm = sorted(raw_pm, key=_extract_pm_sort_key, reverse=True)[:3]
+        pm_lines: List[str] = []
+        for ps in ranked_pm:
+            if isinstance(ps, dict):
+                mkt = _trim_text(ps.get("market", ""), 42)
+                odds = str(ps.get("odds", "")).strip()
+                chg = f" ({ps['change']})" if ps.get("change") else ""
+                pm_lines.append(f"{mkt}：**{odds}**{chg}")
+            else:
+                pm_lines.append(_trim_text(ps, 85))
+        out["polymarket_top"] = pm_lines
+
+    if "social_one_liner" not in out and intel.get("social_pulse"):
+        out["social_one_liner"] = _trim_text(intel["social_pulse"], 95)
+
+    if not out.get("snapshot_line"):
+        pp = dp.get("price_position") or {}
+        tr = dp.get("trend_status") or {}
+        vol = dp.get("volume_analysis") or {}
+        parts = []
+        if pp.get("current_price"):
+            parts.append(str(pp["current_price"]))
+        if tr.get("ma_alignment"):
+            ma_short = str(tr["ma_alignment"]).split()[0]
+            parts.append(ma_short)
+        if vol.get("volume_status"):
+            vr = vol.get("volume_ratio")
+            vr_short = str(vr).split()[0] if vr else ""
+            parts.append(f"{vol['volume_status']}({vr_short})" if vr_short else str(vol["volume_status"]))
+        if parts:
+            out["snapshot_line"] = " · ".join(parts)
+
+    if not out.get("price_levels"):
+        pp = dp.get("price_position") or {}
+        sp = battle.get("sniper_points") or {}
+        levels: Dict[str, str] = {}
+        if sp.get("ideal_buy"):
+            levels["buy"] = _trim_text(sp["ideal_buy"], 80)
+        if pp.get("support_level"):
+            levels["support"] = _trim_text(pp["support_level"], 65)
+        if pp.get("resistance_level"):
+            levels["resistance"] = _trim_text(pp["resistance_level"], 65)
+        if sp.get("stop_loss"):
+            levels["stop_loss"] = _trim_text(sp["stop_loss"], 55)
+        if sp.get("take_profit"):
+            levels["take_profit"] = _trim_text(sp["take_profit"], 55)
+        out["price_levels"] = levels
+
+    if not out.get("watch_conditions"):
+        raw_wc = list(phase.get("watch_conditions") or [])[:2]
+        if raw_wc:
+            out["watch_conditions"] = [_trim_text(w, 95) for w in raw_wc if str(w).strip()]
+
+    if not out.get("action_plan"):
+        pos_adv = core.get("position_advice") or {}
+        plan: Dict[str, str] = {}
+        if pos_adv.get("no_position"):
+            plan["no_position"] = _trim_text(pos_adv["no_position"], 85)
+        if pos_adv.get("has_position"):
+            plan["has_position"] = _trim_text(pos_adv["has_position"], 85)
+        out["action_plan"] = plan
+
+    if not out.get("next_trigger"):
+        nxt = phase.get("next_check_time")
+        ts = core.get("time_sensitivity")
+        if nxt and ts and str(nxt) not in str(ts):
+            out["next_trigger"] = _trim_text(f"{nxt} · {ts}", 75)
+        elif nxt or ts:
+            out["next_trigger"] = _trim_text(nxt or ts, 75)
+
+    if not out.get("strategy_execution"):
+        se_src = battle.get("strategy_execution") or r.get("strategy_execution")
+        if isinstance(se_src, dict) and se_src:
+            out["strategy_execution"] = dict(se_src)
+        elif r.get("strategy_display_name") or r.get("strategy_name"):
+            sp = battle.get("sniper_points") or {}
+            ps = battle.get("position_strategy") or {}
+            auto_se: Dict[str, str] = {}
+            if ps.get("entry_plan"):
+                auto_se["scenario_trigger"] = _trim_text(ps["entry_plan"], 90)
+            elif sp.get("ideal_buy"):
+                auto_se["scenario_trigger"] = _trim_text(f"满足理想买点 {sp['ideal_buy']} 时分批执行", 90)
+            if sp.get("stop_loss"):
+                auto_se["invalidation"] = _trim_text(f"跌破 {sp['stop_loss']} 策略失效止损", 85)
+            if auto_se:
+                out["strategy_execution"] = auto_se
+
+    if not out.get("phase_tag"):
+        aw = str(phase.get("action_window") or "").strip()
+        if aw:
+            out["phase_tag"] = aw.split("（")[0].split("(")[0].strip()
+
+    return out
+
+
+def render_mobile_summary_markdown(
+    results: List[Dict[str, Any]],
+    history_by_code: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> str:
+    """
+    Render Layer 2 AI-summarized mobile digest Markdown.
+    Designed for phone & WeCom single-message delivery (<= 3900B, no wide tables, zero repetition),
+    while preserving the visual identity and safety guardrails of the full Decision Dashboard.
+    """
+    history_by_code = history_by_code or {}
+    report_date = datetime.now().strftime("%Y-%m-%d")
+    report_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    lines: List[str] = [f"# 🎯 {report_date} 决策速览（AI 总结）"]
+
+    if len(results) > 1:
+        buy_cnt = sum(1 for r in results if r.get("decision_type") == "buy")
+        hold_cnt = sum(1 for r in results if r.get("decision_type") == "hold")
+        sell_cnt = sum(1 for r in results if r.get("decision_type") == "sell")
+        lines.append(f"> 共 **{len(results)}** 只 | 🟢买:{buy_cnt} ⚠️观:{hold_cnt} 🔴卖:{sell_cnt}")
+        for r in results:
+            emoji = _signal_emoji(r.get("decision_type", "hold"), r.get("sentiment_score"))
+            safe_badge = "🟢" if emoji == "🟢" else ("🔴" if emoji == "🔴" else "⚠️")
+            lines.append(
+                f"- {safe_badge} **{r.get('stock_name', '')}({r.get('code', '')})**：{r.get('operation_advice', '观望')} · **{r.get('sentiment_score', 'N/A')}分**"
+            )
+
+    for idx, r in enumerate(results):
+        if idx > 0 or len(results) > 1:
+            lines.append("\n---")
+
+        code = r.get("code", "")
+        name = r.get("stock_name", code)
+        score = r.get("sentiment_score", "N/A")
+        advice = str(r.get("operation_advice", "观望"))
+        conf = str(r.get("confidence_level", "中"))
+        emoji = _signal_emoji(r.get("decision_type", "hold"), score)
+        # Use WeCom-safe Unicode 6.0 icons in mobile summary (avoid U+1F7E1 yellow circle / U+1F9ED compass tofu)
+        safe_badge = "🟢" if emoji == "🟢" else ("🔴" if emoji == "🔴" else "⚠️")
+        ms = _distill_mobile_summary(r)
+
+        lines.append(f"\n## {safe_badge} {name} ({code})")
+        phase_tag = ms.get("phase_tag")
+        status_parts = [f"**{advice}**", f"评分 **{score}/100**", f"置信度 **{conf}**"]
+        if phase_tag:
+            status_parts.append(str(phase_tag))
+        lines.append(" | ".join(status_parts))
+
+        strat_label = r.get("strategy_display_name") or r.get("strategy_name")
+        if strat_label:
+            strat_fit = r.get("strategy_fit_score")
+            strat_txt = f"{strat_label}" + (f" · 适配度 {strat_fit}/100" if strat_fit is not None else "")
+            lines.append(f"📌 **策略**：{strat_txt}")
+
+        lines.append(f"\n> **AI 结论**：{ms.get('headline', '')}")
+
+        # Surface guardrail explicitly if score band and final action diverged or guardrail_note was provided
+        band = decision_band_for_score(score)
+        diverged = band is not None and r.get("action") in ("hold", "watch") and band.action in ("buy", "reduce", "sell")
+        guardrail_note = ms.get("guardrail_note") or (
+            _trim_text(r.get("guardrail_reason"), 95) if (diverged and r.get("guardrail_reason")) else ""
+        )
+        if guardrail_note:
+            lines.append(f"> ⚠️ **护栏**：{guardrail_note}")
+
+        # 1. 重要信息速览（一段话总结）+ 利好催化（一句话）+ 风险警报（一句话）
+        news_summary = ms.get("news_summary")
+        pos_one = ms.get("positive_one_liner")
+        risk_one = ms.get("risk_one_liner")
+        if news_summary or pos_one or risk_one:
+            lines.append("\n**📰 重要信息速览**")
+            if news_summary:
+                lines.append(str(news_summary).strip())
+            if pos_one:
+                lines.append(f"- 🟢 **利好催化**：{pos_one}")
+            if risk_one:
+                lines.append(f"- 🔴 **风险警报**：{risk_one}")
+
+        # 2. Polymarket 信号（保留最多 3 个）
+        pm_top = ms.get("polymarket_top") or []
+        if pm_top:
+            lines.append("\n**📊 Polymarket 赔率信号**")
+            for item in pm_top[:3]:
+                lines.append(f"- {item}")
+
+        social = ms.get("social_one_liner")
+        if social:
+            lines.append(f"\n💬 **社区情绪**：{social}")
+
+        # 3. 数据透视（显式保留关键压力位）
+        levels = ms.get("price_levels") or {}
+        plan = ms.get("action_plan") or {}
+        strat_exec = ms.get("strategy_execution") or {}
+        snapshot = ms.get("snapshot_line")
+        if snapshot or levels or (plan and not strat_exec):
+            lines.append("\n**🎯 数据透视**")
+            if snapshot:
+                lines.append(f"- **行情**：{snapshot}")
+            if levels.get("support"):
+                lines.append(f"- **关键支撑位**：{levels['support']}")
+            if levels.get("resistance"):
+                lines.append(f"- **关键压力位**：{levels['resistance']}")
+            if levels.get("buy") and not strat_exec:
+                lines.append(f"- **理想买点**：{levels['buy']}")
+            rc_parts = []
+            if levels.get("stop_loss"):
+                rc_parts.append(f"止损 **{levels['stop_loss']}**")
+            if levels.get("take_profit"):
+                rc_parts.append(f"止盈 **{levels['take_profit']}**")
+            if rc_parts:
+                lines.append(f"- **风控点位**：{' · '.join(rc_parts)}")
+            if not strat_exec:
+                if plan.get("no_position"):
+                    lines.append(f"- **空仓**：{plan['no_position']}")
+                if plan.get("has_position"):
+                    lines.append(f"- **持仓**：{plan['has_position']}")
+
+        # 4. 观察条件（保留）
+        watch_conds = ms.get("watch_conditions") or []
+        if watch_conds:
+            lines.append("\n**🔍 观察条件**")
+            for wc in watch_conds[:2]:
+                lines.append(f"- {wc}")
+
+        # 5. 策略执行方案
+        if isinstance(strat_exec, dict) and strat_exec:
+            exec_title = f"策略执行方案（{strat_label}）" if strat_label else "策略执行方案"
+            lines.append(f"\n**📋 {exec_title}**")
+            if strat_exec.get("logic"):
+                lines.append(f"- **逻辑**：{strat_exec['logic']}")
+            if strat_exec.get("scenario_strong"):
+                lines.append(f"- **强势/高开**：{strat_exec['scenario_strong']}")
+            if strat_exec.get("scenario_trigger"):
+                lines.append(f"- **回踩/建仓**：{strat_exec['scenario_trigger']}")
+            if strat_exec.get("invalidation"):
+                lines.append(f"- **失效/止损**：{strat_exec['invalidation']}")
+
+        footer_meta: List[str] = []
+        if ms.get("next_trigger"):
+            footer_meta.append(f"⏰ **下次检查**：{ms['next_trigger']}")
+        hist_line = _format_compact_history(score, advice, history_by_code.get(code) or [])
+        if hist_line:
+            footer_meta.append(f"📜 **历史评分**：{hist_line}")
+        if ms.get("degraded_warning"):
+            footer_meta.append(f"⚠️ **数据提示**：{ms['degraded_warning']}")
+        if footer_meta:
+            lines.append("")
+            lines.extend(footer_meta)
+
+    lines.append(f"\n*生成时间：{report_ts} · 完整研报已归档 | 仅供参考，不构成投资建议*")
     return "\n".join(lines)

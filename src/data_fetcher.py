@@ -566,6 +566,67 @@ MARKET_INDICES_CONFIG = {
 }
 
 
+def fetch_market_benchmark_snapshot(market: str) -> List[Dict[str, Any]]:
+    """Lightweight benchmark index snapshot (2-3 key indices) for single-stock context (<0.5s)."""
+    region = market.lower()
+    if region not in ("cn", "hk", "us"):
+        return []
+
+    out: List[Dict[str, Any]] = []
+    if region in ("cn", "hk"):
+        targets = (
+            [("sh000001", "上证指数"), ("sz399006", "创业板指"), ("sh000688", "科创50")]
+            if region == "cn"
+            else [("hkHSI", "恒生指数"), ("hkHSTECH", "恒生科技")]
+        )
+        syms = ",".join(c for c, _ in targets)
+        try:
+            resp = requests.get(
+                f"https://qt.gtimg.cn/q={syms}",
+                headers={**HTTP_HEADERS, "Referer": "https://finance.qq.com"},
+                timeout=5,
+            )
+            resp.raise_for_status()
+            resp.encoding = "gbk"
+            lines = [ln.strip() for ln in resp.text.strip().splitlines() if ln.strip()]
+            for (code, name), line in zip(targets, lines):
+                s, e = line.find('"'), line.rfind('"')
+                if s >= 0 and e > s:
+                    p = line[s + 1 : e].split("~")
+                    if len(p) > 32:
+                        curr = _safe_float(p[3])
+                        pct = _safe_float(p[32])
+                        if curr is not None and pct is not None:
+                            out.append({"code": code, "name": name, "current": round(curr, 2), "change_pct": round(pct, 2)})
+            if out:
+                return out
+        except Exception as exc:
+            logger.debug("Tencent benchmark snapshot (%s) failed: %s", region, exc)
+
+    # YFinance fallback (US or failed HK/CN)
+    yf_targets = {
+        "cn": [("sh000001", "上证指数", "000001.SS"), ("sz399006", "创业板指", "399006.SZ")],
+        "hk": [("hkHSI", "恒生指数", "^HSI"), ("hkHSTECH", "恒生科技", "HSTECH.HK")],
+        "us": [("SPX", "标普500", "^GSPC"), ("NDX", "纳斯达克100", "^NDX")],
+    }.get(region, [])
+    try:
+        import yfinance as yf
+
+        for code, name, yf_sym in yf_targets:
+            try:
+                hist = yf.Ticker(yf_sym).history(period="5d")
+                if hist is not None and len(hist) >= 2:
+                    curr = float(hist["Close"].iloc[-1])
+                    prev = float(hist["Close"].iloc[-2])
+                    pct = ((curr - prev) / prev * 100.0) if prev else 0.0
+                    out.append({"code": code, "name": name, "current": round(curr, 2), "change_pct": round(pct, 2)})
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
 def fetch_market_review_data(region: str = "cn") -> Dict[str, Any]:
     """Fetch major market indices (and CN market breadth/sectors if available)."""
     region = region.lower()

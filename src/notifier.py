@@ -56,8 +56,21 @@ def save_wechat_webhook(url: str) -> Path:
     return ENV_PATH
 
 
+# Emojis from Unicode 7.0–12.0 that frequently render as tofu boxes ([][]) on WeCom clients.
+WECOM_UNSAFE_EMOJI_MAP = {
+    "🟡": "⚠️",
+    "🟠": "⚠️",
+    "🧭": "📌",
+    "🛡️": "⚠️",
+    "🛡": "⚠️",
+    "🗣️": "💬",
+    "🗣": "💬",
+    "🤖": "📌",
+}
+
+
 def _sanitize_wecom_markdown(content: str) -> str:
-    """Convert markdown tables/syntax that WeCom renders poorly into clean WeCom-compatible markdown."""
+    """Convert markdown tables/syntax & newer emojis that WeCom renders poorly into clean WeCom-compatible markdown."""
     # WeCom markdown supports headings (#..###), bold (**), links, quote (>), and color tags.
     # Convert markdown tables into clean bullet lines so they look sharp on WeCom mobile/desktop.
     out_lines: List[str] = []
@@ -71,10 +84,16 @@ def _sanitize_wecom_markdown(content: str) -> str:
             if len(cells) >= 2 and cells[0] not in (
                 "指标", "持仓状态", "价格指标", "价格与估值指标", "行动窗口", "关键点位", "时间", "预测事件", "维度", "采集时间"
             ):
-                out_lines.append(f"- **{' | '.join(cells[:2])}**" + (f"：{cells[2]}" if len(cells) > 2 and cells[2] else ""))
+                cleaned_row = f"- **{' | '.join(cells[:2])}**" + (f"：{cells[2]}" if len(cells) > 2 and cells[2] else "")
+                for bad, safe in WECOM_UNSAFE_EMOJI_MAP.items():
+                    cleaned_row = cleaned_row.replace(bad, safe)
+                out_lines.append(cleaned_row)
             continue
-        # Unescape \$ back to $ for WeCom (WeCom doesn't run KaTeX)
-        out_lines.append(line.replace(r"\$", "$"))
+        # Unescape \$ back to $ for WeCom (WeCom doesn't run KaTeX) and replace tofu-prone emojis
+        cleaned = line.replace(r"\$", "$")
+        for bad, safe in WECOM_UNSAFE_EMOJI_MAP.items():
+            cleaned = cleaned.replace(bad, safe)
+        out_lines.append(cleaned)
     return "\n".join(out_lines)
 
 
