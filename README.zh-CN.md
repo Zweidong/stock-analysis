@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个本地优先的智能多市场股票分析引擎，融合 **多源容灾行情与基本面**、**100 分趋势交易评分**、**14 组机构级量化多因子**、**20 套交易策略**、**Polymarket 预测市场实时赔率** 以及 **按需触发的 Reddit / TikTok 跨平台舆情**，同时支持命令行独立运行、定时自动化与 AI 对话零 API Key 调用。
+一个本地优先的智能多市场股票分析引擎，融合 **多源容灾行情与基本面**、**100 分趋势交易评分**、**14 组机构级量化多因子**、**RACPE 1日/5日/20日价格上下限预测**、**20 套交易策略**、**质量门控 Polymarket 预测市场动态融合** 以及 **按需触发的 Reddit / TikTok 跨平台舆情**，同时支持命令行独立运行、定时自动化与 AI 对话零 API Key 调用。
 
 > 核心交易纪律与决策仪表盘架构灵感源自 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis)（MIT License），按需社交舆情桥接自 [mvanhorn/last30days-skill](https://github.com/mvanhorn/last30days-skill)。
 
@@ -18,17 +18,21 @@
    - 均线排列（`MA5/MA10/MA20/MA60`，30 分）、严进不追高乖离率（20 分）、量能形态（15 分）、均线支撑（10 分）、`MACD(12,26,9)`（15 分）、TA-Lib 口径 Wilder `RSI(6/12/24)`（10 分）。
 3. **14 组机构级量化多因子引擎**（`src/quant_factors.py`）
    - 布林带 `(20,2)` 与 Squeeze、无前视偏差唐奇安通道、`ATR(14)` 吊灯 `2xATR` 追踪止损与 `2R` 止盈、`HV20`、`VCP` 波动收缩、`KDJ(9,3,3)`、Wilder `ADX(14)/+DI/-DI`、`OBV` 量价背离、`VWAP20`、`MFI(14)`、多周期 `ROC`、60 日最大回撤与年化夏普比率。
-4. **Polymarket 预测市场赔率融合（默认开启，0 费用）**（`src/intel_fetcher.py`）
+4. **RACPE 多周期价格上下限预测与 Walk-Forward 回测**（`src/price_bounds.py`、`src/pm_quant.py`、`src/storage.py`）
+   - 基于分周期因果 `Yang-Zhang (20/60/120日)` + `RiskMetrics EWMA (λ=0.94)` 混合波动率（含 Squeeze 收敛重加权）、市场状态自适应有界漂移与均值回归锚点，以及无前视偏差滚动加权共形分位数校准，输出 **1日 / 5日 / 20日** 核心区间（80%）与极端风控边界（95%）。
+   - 结合关键均线/布林/唐奇安/筹码等结构位共振软吸附，并自动执行涨跌停硬截断（A 股 ±10%/±20%/±30%/ST ±5%、台股 ±10%、韩股 ±30%）。
+   - 内置 SQLite `price_bound_predictions` 双轨对照表（纯量化 vs. PM 融合），到期自动核验命中率与对数 Winkler 区间评分，并提供 `main.py backtest` 与 `BOLL(20,2)`、`2xATR(14)` 基线对比。
+5. **质量门控 Polymarket 动态融合与产业链代理映射（默认开启，0 费用）**（`src/intel_fetcher.py`、`src/pm_quant.py`、`config/pm_proxies.yaml`）
    - 直连 Polymarket Gamma 公开 API（`gamma-api.polymarket.com`），**不消耗任何付费 API 额度**。
-   - 内置常见标的→实体/高管/产品别名映射与严格词边界过滤（防止 `MU` 误匹配曼联等噪音），优先排序企业/财务/治理/产品盘口，自动弱化私人八卦。
-   - 聚焦 **% 赔率** 与 **1日 / 1周 / 1月变动（pct）**，自动触发高风险预警（负面盘口 ≥ 50% 或周涨幅 ≥ +15 pct）。
-   - 当个股（如 A 股）无直接 Polymarket 盘口时，自动切换为 **宏观风向标兜底**（美联储利率决议、衰退预期、中美宏观等）并显式标注，绝不混淆个股事件。
-5. **按需叠加 Reddit / TikTok 社区舆情**（`src/intel_fetcher.py`）
+   - 内置常见标的→实体/高管/产品别名映射与严格词边界过滤（防止 `MU` 误匹配曼联等噪音），支持价格阶梯定向召回，优先排序企业/财务/价格盘口并自动过滤八卦盘口。
+   - 聚焦 **% 赔率** 与 **1日 / 1周 / 1月变动（pct）**，自动触发高风险预警（负面盘口 ≥ 50% 或周涨幅 ≥ +15 pct）；并通过价差（剔除 `spread > 0.25`）、流动性与到期匹配质量门控，按 `Tier 1/2/3` 及宏观兜底计算动态融合权重、赔率动量漂移偏置与事件熵跳跃方差。
+   - 严格区分三种作用域（`stock` / `supply_chain_proxy` / `macro_fallback`）：针对 A 股/港股/全球产业链标的（如 AI 光模块/服务器、半导体、黄金、新能源、油气及加密概念股），通过 `config/pm_proxies.yaml` 与 60 日滞后滚动相关性动态 β 校准引入海外代理盘口，并与个股策略路由严格隔离；无匹配代理时自动回退宏观风向标。
+6. **按需叠加 Reddit / TikTok 社区舆情**（`src/intel_fetcher.py`）
    - 仅在显式传入 `--social reddit,tiktok` 时才调用本机 `last30days` 引擎，日常分析 **0 社交额度消耗**；支持 `default`（完整深度）与 `quick`（快速省额度）两档。
-6. **20 套交易策略自动匹配 + 双层仪表盘（完整归档 + AI 手机总结）+ 企业微信单条直达**（`src/strategy_router.py`、`src/decision_engine.py`、`src/storage.py`、`src/notifier.py`）
+7. **20 套交易策略自动匹配 + 双层仪表盘（完整归档 + AI 手机总结）+ 企业微信单条直达**（`src/strategy_router.py`、`src/decision_engine.py`、`src/storage.py`、`src/notifier.py`）
    - 自动识别市场状态并从 20 套内置 YAML 策略中匹配最优策略（`--strategy auto`，支持 `main.py match` 查看 Top 候选排名）。
-   - 自动附带对应市场核心基准指数与异动必查提醒，配合 Canonical 5 档动作口径与市场阶段护栏。
-   - 保持 Layer 1 完整决策仪表盘原样式归档不变，同时新增 Layer 2 **AI 手机总结版**（一段话速览、一句话利好/风险、Top 3 Polymarket、关键压力位、观察条件与可执行策略方案），并内置企业微信 Emoji 清洗器避免客户端方块乱码、单只标的单条直达。
+   - 自动附带对应市场核心基准指数与异动必查提醒，配合 Canonical 5 档动作口径、市场阶段护栏与 `1日/5日/20日` 价格上下限区间及历史双轨核验表现。
+   - 保持 Layer 1 完整决策仪表盘原样式归档不变，同时新增 Layer 2 **AI 手机总结版**（一段话速览、一句话利好/风险、Top 3 Polymarket、关键压力位、预测区间、观察条件与可执行策略方案），并内置企业微信 Emoji 清洗器避免客户端方块乱码、单只标的单条直达。
 
 ---
 
@@ -38,14 +42,18 @@
 flowchart LR
     U["CLI / AI 对话 / 定时任务"] --> M["market_context.py\n7大市场识别与交易阶段判定"]
     M --> D["data_fetcher.py\n多源容灾行情 + 估值/财报/筹码"]
+    PX["config/pm_proxies.yaml\n产业链与资产代理映射"] --> P
     U --> P["intel_fetcher.py (Layer A)\nPolymarket Gamma 直连 (默认开启 | 0额度)"]
     U -. "仅在 --social 指定时触发" .-> S["intel_fetcher.py (Layer B)\n桥接 last30days (Reddit / TikTok)"]
     D --> T["stock_analyzer.py + quant_factors.py\n100分趋势评分 + 14组量化多因子"]
+    D --> PB["price_bounds.py + pm_quant.py\nRACPE 1/5/20日上下限 & 质量门控PM融合"]
+    P --> PB
     ST["strategies/*.yaml\n20套交易策略"] --> E["decision_engine.py\n上下文融合 + 护栏校验 + 仪表盘渲染"]
     T --> E
+    PB --> E
     P --> E
     S --> E
-    E --> DB["storage.py\nSQLite 历史评分 & 赔率快照对比"]
+    E --> DB["storage.py\nSQLite 历史评分、赔率快照 & 双轨上下限核验"]
     E --> N["notifier.py\n企业微信 Webhook 自动分段推送"]
 ```
 
@@ -109,10 +117,13 @@ python main.py match NVDA 300308 --top 5
 # 6. 护栏校验、写入历史库并同时渲染「完整归档版 + AI 手机总结版」
 python main.py render dashboard.json --save --out reports/NVDA_report.md --mobile-out reports/NVDA_mobile.md
 
-# 7. 查询历史分析评分与 Polymarket 赔率快照
+# 7. 查询历史分析评分、Polymarket 赔率快照与价格上下限双轨核验记录
 python main.py history NVDA
 
-# 8. 将渲染好的报告（推荐手机总结版）推送至企业微信（自动读取 .env 中的 WECHAT_WEBHOOK_URL）
+# 8. Walk-Forward 回测 RACPE 价格上下限（对比 BOLL(20,2) 与 2xATR(14) 基线）
+python main.py backtest NVDA 300308 --days 400 --horizons 1,5,20
+
+# 9. 将渲染好的报告（推荐手机总结版）推送至企业微信（自动读取 .env 中的 WECHAT_WEBHOOK_URL）
 python main.py notify --file reports/NVDA_mobile.md
 ```
 
@@ -126,22 +137,26 @@ stock-analysis/
 ├── requirements.txt         # Python 依赖清单
 ├── run_windows.bat          # Windows 一键启动脚本
 ├── .env.example             # 环境变量模板（无任何密钥）
+├── config/
+│   └── pm_proxies.yaml      # A/港股产业链与大宗/加密资产 Polymarket 代理映射
 ├── src/
-│   ├── market_context.py    # 7大市场代码规范化与交易阶段判定
+│   ├── market_context.py    # 7大市场代码规范化、交易阶段判定与涨跌停规则
 │   ├── data_fetcher.py      # 多源降级行情、估值、财报、筹码与资金流
 │   ├── rsi.py               # 纯 NumPy TA-Lib 兼容 Wilder RSI
 │   ├── stock_analyzer.py    # 100分技术趋势评分与5档口径
 │   ├── quant_factors.py     # 14组机构级量化多因子
-│   ├── intel_fetcher.py     # Polymarket Gamma 采集 + 按需 last30days 桥接
+│   ├── pm_quant.py          # 质量门控 Polymarket 解析、PAV 隐含波动率与代理相关性 β
+│   ├── price_bounds.py      # RACPE 1/5/20日上下限预测与 Walk-Forward 回测器
+│   ├── intel_fetcher.py     # Polymarket Gamma + 代理映射解析 + 按需 last30days 桥接
 │   ├── strategy_loader.py   # 20套 YAML 策略加载器（支持中英文别名）
 │   ├── strategy_router.py   # 市场状态识别与 20 套策略自动适配打分
 │   ├── decision_engine.py   # 上下文打包、护栏校验、完整版与手机版双层渲染
-│   ├── storage.py           # SQLite 历史评分与赔率快照存储
+│   ├── storage.py           # SQLite 历史评分、赔率快照与双轨上下限预测存储
 │   └── notifier.py          # 企业微信 Webhook 分段推送与 Emoji 清洗器
 ├── strategies/              # 20套自然语言交易策略 YAML
 ├── tests/
 │   └── test_core.py         # 确定性单元测试
-├── data/                    # 本地 SQLite 数据库目录（已 gitignore）
+├── data/                    # 本地 SQLite 数据库与 proxy_cache/ 缓存目录（已 gitignore）
 └── reports/                 # 本地生成的报告目录（已 gitignore）
 ```
 
@@ -156,7 +171,7 @@ PYTHONPATH=. python tests/test_core.py
 ```
 
 **隐私与安全保障**：
-- `.env`、`data/*.db`、`reports/*.md` 与 `.venv/` 均已被 `.gitignore` 隔离，个人企业微信 Webhook URL、历史记录与本地报告不会被提交到仓库。
+- `.env`、`data/*.db`、`data/proxy_cache/`、`reports/*.md` 与 `.venv/` 均已被 `.gitignore` 隔离，个人企业微信 Webhook URL、代理缓存、历史记录与本地报告不会被提交到仓库。
 - 所有密钥均通过本地 `.env` 或系统环境变量注入，源码中零硬编码凭据。
 
 ---

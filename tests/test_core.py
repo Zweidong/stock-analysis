@@ -19,14 +19,17 @@ from src.intel_fetcher import (
     _extract_event_card,
     _matches_any_term,
     resolve_entity_queries,
+    resolve_supply_chain_proxies,
 )
-from src.market_context import detect_market, normalize_stock_code
+from src.market_context import detect_market, get_daily_price_limit_pct, normalize_stock_code
+from src.pm_quant import _pav_isotonic_decreasing, compute_pm_horizon_signal, parse_pm_markets
+from src.price_bounds import backtest_price_bounds, format_price_bounds_markdown, predict_price_bounds
 from src.quant_factors import compute_quant_factors
 from src.rsi import wilder_rsi
 from src.stock_analyzer import StockTrendAnalyzer, TrendStatus
 from src.storage import HistoryStore
 from src.strategy_loader import load_all_strategies
-from src.strategy_router import match_optimal_strategies
+from src.strategy_router import extract_routing_features, match_optimal_strategies
 
 
 def _make_bull_df(n: int = 80) -> pd.DataFrame:
@@ -499,6 +502,336 @@ def test_mobile_summary_layer():
     assert "共 **2** 只" in mob_multi and "Apple(AAPL)" in mob_multi
 
 
+def test_pm_quant_parsing_and_quality_gating():
+    # 1. Verify _extract_event_card keeps top-3 display outcomes AND full all_outcomes + quality metadata
+    mu_ladder_ev = {
+        "slug": "will-mu-hit-week-of-december-7-2026",
+        "title": "What will Micron Technology, Inc. (MU) hit Week of December 7 2026?",
+        "endDate": "2026-12-12T00:00:00Z",
+        "closed": False,
+        "liquidity": 25000.0,
+        "volume24hr": 8000.0,
+        "markets": [
+            {"groupItemTitle": "↑ $750", "question": "Will MU hit $750?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.75","0.25"]', "spread": 0.02, "liquidityNum": 5000, "volume24hr": 1500, "active": True, "closed": False},
+            {"groupItemTitle": "↑ $780", "question": "Will MU hit $780?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.52","0.48"]', "spread": 0.02, "liquidityNum": 4500, "volume24hr": 1400, "active": True, "closed": False},
+            {"groupItemTitle": "↑ $810", "question": "Will MU hit $810?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.32","0.68"]', "spread": 0.03, "liquidityNum": 4000, "volume24hr": 1200, "active": True, "closed": False},
+            {"groupItemTitle": "↑ $840", "question": "Will MU hit $840?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.18","0.82"]', "spread": 0.03, "liquidityNum": 3800, "volume24hr": 1100, "active": True, "closed": False},
+            {"groupItemTitle": "↑ $870", "question": "Will MU hit $870?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.10","0.90"]', "spread": 0.03, "liquidityNum": 3500, "volume24hr": 900, "active": True, "closed": False},
+            {"groupItemTitle": "↑ $900", "question": "Will MU hit $900?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.04","0.96"]', "spread": 0.03, "liquidityNum": 3000, "volume24hr": 700, "active": True, "closed": False},
+            {"groupItemTitle": "↓ $700", "question": "Will MU hit $700?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.28","0.72"]', "spread": 0.03, "liquidityNum": 3200, "volume24hr": 800, "active": True, "closed": False},
+            {"groupItemTitle": "↓ $600", "question": "Will MU hit $600?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.12","0.88"]', "spread": 0.28, "liquidityNum": 150, "volume24hr": 20, "active": True, "closed": False},
+        ],
+    }
+    card_mu = _extract_event_card(mu_ladder_ev, scope="stock", match_terms=["Micron"])
+    assert card_mu is not None
+    assert len(card_mu["outcomes"]) == 3
+    assert len(card_mu["all_outcomes"]) == 8
+    assert card_mu["event_liquidity"] == 25000.0
+
+    # Format B (close above) + non-price revenue guard + Format C (barrier dates) + Market Cap + Gossip filter
+    rev_ev = {
+        "slug": "will-micron-q1-nand-revenue-be-above",
+        "title": "Will Micron Q1 NAND revenue be above __?",
+        "endDate": "2026-12-23T00:00:00Z",
+        "closed": False,
+        "markets": [{"groupItemTitle": "$16.0B", "question": "Will Micron Q1 NAND revenue be above $16.0B?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.76","0.24"]', "spread": 0.04, "liquidityNum": 1000}],
+    }
+    close_ev = {
+        "slug": "mu-close-above-dec",
+        "title": "Will Micron (MU) close above ___ end of December?",
+        "endDate": "2026-12-31T00:00:00Z",
+        "closed": False,
+        "liquidity": 18000.0,
+        "volume24hr": 5000.0,
+        "markets": [
+            {"groupItemTitle": "$680", "question": "Close above $680?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.72","0.28"]', "spread": 0.02},
+            {"groupItemTitle": "$740", "question": "Close above $740?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.46","0.54"]', "spread": 0.02},
+            {"groupItemTitle": "$800", "question": "Close above $800?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.20","0.80"]', "spread": 0.02},
+        ],
+    }
+    barrier_ev = {
+        "slug": "nvda-below-125",
+        "title": "NVIDIA below pre-Jensen return closing low ($125.53) by...?",
+        "endDate": "2026-12-31T00:00:00Z",
+        "closed": False,
+        "liquidity": 20000.0,
+        "volume24hr": 6000.0,
+        "markets": [
+            {"groupItemTitle": "December 11", "question": "Below $125.53 by Dec 11?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.36","0.64"]', "spread": 0.04, "endDate": "2026-12-11T00:00:00Z"},
+            {"groupItemTitle": "December 31", "question": "Below $125.53 by Dec 31?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.52","0.48"]', "spread": 0.04, "endDate": "2026-12-31T00:00:00Z"},
+        ],
+    }
+    mcap_ev = {
+        "slug": "nvda-mcap-4t",
+        "title": "Nvidia market cap above $4T end of 2026?",
+        "endDate": "2026-12-31T00:00:00Z",
+        "closed": False,
+        "liquidity": 40000.0,
+        "volume24hr": 10000.0,
+        "markets": [
+            {"groupItemTitle": "Named CEO; Under $4T", "question": "Under $4T?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.82","0.18"]', "spread": 0.02},
+        ],
+    }
+    gossip_ev = {
+        "slug": "jensen-affairs",
+        "title": "How many Jensen Huang affairs will be reported by December 31?",
+        "endDate": "2026-12-31T00:00:00Z",
+        "closed": False,
+        "markets": [{"groupItemTitle": "4", "question": "4 affairs?", "outcomes": '["Yes","No"]', "outcomePrices": '["0.71","0.29"]', "spread": 0.02}],
+    }
+    crypto_proxy_card = {
+        "slug": "what-price-will-bitcoin-hit-in-december-2026",
+        "title": "What price will Bitcoin hit in December 2026?",
+        "close_date": "2026-12-31",
+        "scope": "supply_chain_proxy",
+        "event_liquidity": 90000.0,
+        "event_volume_24h": 40000.0,
+        "proxy_meta": {"proxy_name": "BTC", "yf_ticker": "BTC-USD", "base_beta": 0.55, "direction": 1},
+        "outcomes": [],
+        "all_outcomes": [
+            {"label": "↑ 48,000", "question": "Hit 48,000?", "prob_pct": 13.5, "spread": 0.01, "end_date": "2026-12-31"},
+            {"label": "↑ 49,000", "question": "Hit 49,000?", "prob_pct": 6.5, "spread": 0.01, "end_date": "2026-12-31"},
+        ],
+    }
+
+    card_rev = _extract_event_card(rev_ev, scope="stock")
+    card_close = _extract_event_card(close_ev, scope="stock")
+    card_bar = _extract_event_card(barrier_ev, scope="stock")
+    card_mcap = _extract_event_card(mcap_ev, scope="stock")
+    card_gossip = _extract_event_card(gossip_ev, scope="stock")
+    assert card_gossip is not None and card_gossip["is_gossip"] is True
+
+    parsed_mu = parse_pm_markets([card_mu, card_rev, card_close], current_price=727.0, market_cap=None, asof_date="2026-12-05")
+    assert len(parsed_mu["ladders"]) == 2  # Format A + Format B; revenue was NOT parsed as a price ladder
+    assert len(parsed_mu["events"]) == 1   # revenue stays general event
+    assert any(d.get("label") == "↓ $600" and "spread" in d.get("reason", "") for d in parsed_mu["dropped"])
+
+    parsed_nvda = parse_pm_markets([card_bar, card_mcap, card_gossip], current_price=138.81, market_cap=3.38e12, asof_date="2026-12-05")
+    assert any(b["kind"] == "price_barrier_dates" for b in parsed_nvda["barriers"])
+    assert any(b["kind"] == "market_cap_threshold" for b in parsed_nvda["barriers"])
+    assert any(d.get("reason") == "gossip_filtered" for d in parsed_nvda["dropped"])
+
+    parsed_crypto = parse_pm_markets([crypto_proxy_card], current_price=200.0, market_cap=None, asof_date="2026-12-05", proxy_spots={"BTC-USD": 45000.0})
+    assert len(parsed_crypto["ladders"]) == 1 and parsed_crypto["ladders"][0]["strikes"][0]["strike"] == 48000.0
+
+    # PAV Isotonic check
+    iso = _pav_isotonic_decreasing(np.array([0.50, 0.60, 0.30, 0.10]), np.array([1.0, 1.0, 1.0, 1.0]))
+    assert np.all(np.diff(iso) <= 1e-12)
+
+    # Dynamic weight sensitivity: high liquidity + tight spread > low liquidity + wide spread
+    sig_hi = compute_pm_horizon_signal({"enabled": True, "scope": "stock", "markets": [card_mu]}, current_price=727.0, market_cap=None, asof_date="2026-12-05", horizon_days=5, enable_proxy_corr=False)
+    low_liq_card = dict(card_mu)
+    low_liq_card["event_liquidity"] = 400.0
+    low_liq_card["event_volume_24h"] = 40.0
+    low_liq_card["all_outcomes"] = [{**o, "spread": 0.20} for o in card_mu["all_outcomes"]]
+    sig_lo = compute_pm_horizon_signal({"enabled": True, "scope": "stock", "markets": [low_liq_card]}, current_price=727.0, market_cap=None, asof_date="2026-12-05", horizon_days=5, enable_proxy_corr=False)
+    assert 0.0 < sig_lo["effective_weight"] < sig_hi["effective_weight"] <= 0.65
+    assert sig_hi["implied_bounds"] is not None and sig_hi["upper_available"] is True
+
+
+def test_supply_chain_proxy_resolution_and_isolation():
+    p_300308 = resolve_supply_chain_proxies("300308", "中际旭创", "cn")
+    assert p_300308 is not None and "AI" in p_300308["theme"]
+    assert p_300308["proxies"][0]["yf_ticker"] == "NVDA"
+
+    p_601899 = resolve_supply_chain_proxies("601899", "紫金矿业", "cn")
+    assert p_601899 is not None and "黄金" in p_601899["theme"]
+
+    # Unconfigured stock matches via industry_rules keyword fallback
+    p_sdgold = resolve_supply_chain_proxies("600547", "山东黄金", "cn", realtime={"industry": "黄金开采"})
+    assert p_sdgold is not None and p_sdgold["source"].startswith("industry_rule:")
+
+    # Non-proxy domestic consumer stock -> None (macro fallback)
+    p_moutai = resolve_supply_chain_proxies("600519", "贵州茅台", "cn", realtime={"industry": "白酒"})
+    assert p_moutai is None
+
+    # Augment mode for crypto stock
+    p_mstr = resolve_supply_chain_proxies("MSTR", "MicroStrategy", "us")
+    assert p_mstr is not None and p_mstr["mode"] == "augment"
+
+    # Strategy router isolation: supply_chain_proxy must NOT trigger pm_stock_active=True
+    df = _make_bull_df(80)
+    t_dict = StockTrendAnalyzer().analyze(df, "300308").to_dict()
+    pm_proxy = {
+        "enabled": True,
+        "scope": "supply_chain_proxy",
+        "proxy_theme": "AI算力/光模块",
+        "markets": [{"slug": "nvda-below", "title": "NVIDIA below $125", "scope": "supply_chain_proxy", "outcomes": [{"label": "Yes", "prob_pct": 53.0, "delta_1d_pts": 20.0, "delta_1w_pts": 20.0}]}],
+        "risk_flags": [],
+        "proxy_risk_flags": [{"title": "NVIDIA below $125", "outcome": "Yes", "reason": "53%"}],
+    }
+    feats = extract_routing_features(df, t_dict, t_dict.get("quant_factors") or {}, polymarket=pm_proxy)
+    assert feats["pm_stock_active"] is False
+    routing = match_optimal_strategies(df, t_dict, polymarket=pm_proxy)
+    assert routing.primary is not None and routing.primary.name != "event_driven"
+
+
+def test_price_bounds_racpe_limits_and_backtest():
+    # Daily price limit helper checks
+    assert get_daily_price_limit_pct("600519", "cn", "贵州茅台") == 0.10
+    assert get_daily_price_limit_pct("300308", "cn", "中际旭创") == 0.20
+    assert get_daily_price_limit_pct("688981", "cn", "中芯国际") == 0.20
+    assert get_daily_price_limit_pct("830799", "cn", "艾融软件") == 0.30
+    assert get_daily_price_limit_pct("600000", "cn", "ST测试") == 0.05
+    assert get_daily_price_limit_pct("NVDA", "us", "NVIDIA") is None
+
+    # Build 160-bar synthetic volatile series to test H=1/5/20 bounds, daily limit clamping, and backtest
+    rng = np.random.default_rng(42)
+    n = 160
+    rets = rng.normal(0.0005, 0.035, size=n)
+    c = 100.0 * np.exp(np.cumsum(rets))
+    o = c * np.exp(rng.normal(0.0, 0.008, size=n))
+    h = np.maximum(o, c) * (1.0 + np.abs(rng.normal(0.01, 0.012, size=n)))
+    l = np.minimum(o, c) * (1.0 - np.abs(rng.normal(0.01, 0.012, size=n)))
+    v = np.full(n, 1_000_000.0)
+    df_vol = _make_df_from_ohlcv(o, h, l, c, v)
+    t_res = StockTrendAnalyzer().analyze(df_vol, "600519").to_dict()
+
+    pb_cn = predict_price_bounds(
+        df=df_vol,
+        code="600519",
+        market="cn",
+        stock_name="贵州茅台",
+        trend_dict=t_res,
+        quant_dict=t_res.get("quant_factors"),
+        horizons=(1, 5, 20),
+        enable_proxy_corr=False,
+    )
+    assert pb_cn["sufficient_data"] is True
+    cur_p = pb_cn["current_price"]
+    for hk in ("1", "5", "20"):
+        hb = pb_cn["horizons"][hk]
+        assert 0 < hb["lower_95"] <= hb["lower_80"] < cur_p < hb["upper_80"] <= hb["upper_95"]
+    # 1d CN Main Board hard clamped within +/- 10%
+    h1_cn = pb_cn["horizons"]["1"]
+    assert h1_cn["upper_95"] <= round(cur_p * 1.10 + 0.02, 2)
+    assert h1_cn["lower_95"] >= round(cur_p * 0.90 - 0.02, 2)
+
+    # Polymarket Tier-1 fusion pulls bounds toward PM ladder
+    cur_us = float(c[-1])
+    asof_dt = pd.Timestamp(df_vol["date"].iloc[-1])
+    end_near = (asof_dt + pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+    pm_card = {
+        "slug": "test-us-hit",
+        "title": "What will TEST hit this week?",
+        "close_date": end_near,
+        "scope": "stock",
+        "event_liquidity": 60000.0,
+        "event_volume_24h": 25000.0,
+        "outcomes": [],
+        "all_outcomes": [
+            {"label": f"↑ ${cur_us * 1.12:.2f}", "question": "Hit up1?", "prob_pct": 25.0, "spread": 0.01, "end_date": end_near},
+            {"label": f"↑ ${cur_us * 1.25:.2f}", "question": "Hit up2?", "prob_pct": 8.0, "spread": 0.01, "end_date": end_near},
+            {"label": f"↓ ${cur_us * 0.88:.2f}", "question": "Hit dn1?", "prob_pct": 22.0, "spread": 0.01, "end_date": end_near},
+            {"label": f"↓ ${cur_us * 0.78:.2f}", "question": "Hit dn2?", "prob_pct": 7.0, "spread": 0.01, "end_date": end_near},
+        ],
+    }
+    pb_pm = predict_price_bounds(
+        df=df_vol,
+        code="TEST",
+        market="us",
+        stock_name="Test Corp",
+        trend_dict=t_res,
+        quant_dict=t_res.get("quant_factors"),
+        polymarket={"enabled": True, "scope": "stock", "markets": [pm_card], "risk_flags": []},
+        horizons=(1, 5, 20),
+        enable_proxy_corr=False,
+    )
+    h5_pm = pb_pm["horizons"]["5"]
+    assert h5_pm["pm_weight"] > 0.35
+    assert h5_pm["fused_bounds"]["upper_80"] != h5_pm["quant_bounds"]["upper_80"]
+    assert "PM融合权重" in format_price_bounds_markdown(pb_pm)
+
+    # Walk-forward backtest
+    bt = backtest_price_bounds(df_vol, "TEST", market="us", horizons=(1, 5, 20), min_train_bars=70)
+    assert bt["sufficient_data"] is True
+    for hk in ("1", "5", "20"):
+        hr = bt["horizons"][hk]
+        assert hr["n_eval"] >= 30
+        assert 40.0 <= hr["racpe"]["coverage_80_pct"] <= 100.0
+        assert hr["racpe"]["coverage_95_pct"] >= hr["racpe"]["coverage_80_pct"]
+        assert hr["racpe"]["winkler_80"] > 0
+
+
+def test_dual_track_storage_and_rendering():
+    df_full = _make_bull_df(120)
+    df_train = df_full.iloc[:90].copy()
+    t_res = StockTrendAnalyzer().analyze(df_train, "MU").to_dict()
+    pb = predict_price_bounds(
+        df=df_train,
+        code="MU",
+        market="us",
+        stock_name="Micron Technology",
+        trend_dict=t_res,
+        quant_dict=t_res.get("quant_factors"),
+        horizons=(1, 5, 20),
+        enable_proxy_corr=False,
+    )
+    assert pb["sufficient_data"] is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = HistoryStore(db_path=Path(tmp) / "pb_test.db")
+        cnt1 = store.save_price_bound_predictions("MU", "us", pb, regime="trending_up")
+        cnt2 = store.save_price_bound_predictions("MU", "us", pb, regime="trending_up")
+        assert cnt1 == 3 and cnt2 == 3
+        # Same-day deduplication -> still 3 rows total
+        assert len(store.get_price_bound_history("MU", limit=10)) == 3
+
+        # After 6 trading days: 1d and 5d mature, 20d still pending
+        ev1 = store.evaluate_matured_predictions("MU", df_full.iloc[:96])
+        assert ev1 == 2
+        tr1 = store.get_price_bound_track_record("MU")
+        assert tr1["total_evaluated"] == 2
+
+        # After 30 trading days: all 3 horizons mature
+        ev2 = store.evaluate_matured_predictions("MU", df_full)
+        assert ev2 == 1
+        tr2 = store.get_price_bound_track_record("MU")
+        assert tr2["total_evaluated"] == 3
+        assert tr2["quant_avg_winkler"] is not None and tr2["fused_avg_winkler"] is not None
+
+        # Full Dashboard & Mobile Summary rendering with price_bounds
+        payload = {
+            "code": "MU",
+            "stock_name": "Micron Technology",
+            "sentiment_score": 68,
+            "operation_advice": "买入",
+            "action": "buy",
+            "decision_type": "buy",
+            "trend_prediction": "震荡上行",
+            "confidence_level": "中",
+            "price_bounds": pb,
+            "price_bound_track_record": tr2,
+            "dashboard": {
+                "core_conclusion": {"one_sentence": "趋势偏强，关注1日/5日预测区间上下沿执行分批策略。"},
+                "data_perspective": {
+                    "price_position": {
+                        "current_price": str(pb["current_price"]),
+                        "ma5": "135.0",
+                        "ma10": "133.0",
+                        "ma20": "130.0",
+                        "bias_ma5": "1.5",
+                        "bias_status": "健康",
+                        "support_level": "133.0",
+                        "resistance_level": "142.0",
+                    },
+                },
+            },
+        }
+        full_md = render_dashboard_markdown([payload])
+        assert "价格上下限预测区间（1日 / 5日 / 20日）" in full_md
+        assert "历史双轨核验" in full_md
+
+        mob_md = render_mobile_summary_markdown([payload])
+        assert "预测区间" in mob_md
+        assert "|---|" not in mob_md
+        sanitized = _sanitize_wecom_markdown(mob_md)
+        for bad in ("🟡", "🧭", "🛡️", "🗣️"):
+            assert bad not in sanitized
+        chunks = split_utf8_chunks(sanitized)
+        assert len(chunks) == 1
+
+
 if __name__ == "__main__":
     test_market_normalization()
     test_trend_and_quant_engine()
@@ -506,4 +839,8 @@ if __name__ == "__main__":
     test_polymarket_entity_parsing_and_storage()
     test_auto_strategy_matching()
     test_mobile_summary_layer()
+    test_pm_quant_parsing_and_quality_gating()
+    test_supply_chain_proxy_resolution_and_isolation()
+    test_price_bounds_racpe_limits_and_backtest()
+    test_dual_track_storage_and_rendering()
     print("ALL_UNIT_TESTS_PASSED")

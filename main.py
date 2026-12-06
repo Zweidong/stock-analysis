@@ -26,7 +26,7 @@ import json
 import sys
 from pathlib import Path
 
-from src.data_fetcher import fetch_market_review_data
+from src.data_fetcher import fetch_market_review_data, fetch_stock_bundle
 from src.decision_engine import (
     apply_decision_guardrails,
     build_analysis_context,
@@ -37,6 +37,7 @@ from src.decision_engine import (
 from src.intel_fetcher import fetch_macro_polymarket_signals
 from src.market_context import normalize_stock_code
 from src.notifier import save_wechat_webhook, send_wechat_markdown
+from src.price_bounds import backtest_price_bounds
 from src.storage import HistoryStore
 from src.strategy_loader import load_all_strategies
 
@@ -89,6 +90,9 @@ def cmd_render(args: argparse.Namespace) -> int:
         code = str(item.get("code", ""))
         if code:
             history_by_code[code] = store.get_recent(code, limit=5)
+            pb_track = store.get_price_bound_track_record(code)
+            if pb_track.get("total_evaluated", 0) > 0:
+                item.setdefault("price_bound_track_record", pb_track)
         if args.save and code:
             effective_strategy = (
                 args.strategy
@@ -96,6 +100,14 @@ def cmd_render(args: argparse.Namespace) -> int:
                 else (item.get("strategy_name") or args.strategy or "default")
             )
             store.save_result(item, strategy_name=str(effective_strategy))
+            pb = item.get("price_bounds")
+            if isinstance(pb, dict) and pb.get("sufficient_data") and pb.get("horizons"):
+                store.save_price_bound_predictions(
+                    code,
+                    str(item.get("market") or pb.get("market") or ""),
+                    pb,
+                    regime=str(item.get("strategy_name") or ""),
+                )
         processed.append(item)
 
     full_md = render_dashboard_markdown(processed, history_by_code=history_by_code)
@@ -245,7 +257,9 @@ def cmd_history(args: argparse.Namespace) -> int:
     store = HistoryStore()
     rows = store.get_recent(code, limit=args.limit)
     pm_rows = store.get_recent_polymarket(code, limit=args.limit)
-    if not rows and not pm_rows:
+    pb_rows = store.get_price_bound_history(code, limit=args.limit)
+    pb_track = store.get_price_bound_track_record(code)
+    if not rows and not pm_rows and not pb_rows:
         print(f"暂无 {code} 的历史分析记录。")
         return 0
     if rows:
@@ -265,6 +279,78 @@ def cmd_history(args: argparse.Namespace) -> int:
             print(
                 f"| {str(p['captured_at'])[:16]} | {p['event_title']} | {p['top_outcome']} | {p['prob_pct']}% | {w} | {p['scope']} |"
             )
+    if pb_rows:
+        print(f"\n## 📐 {code} 历史价格上下限预测（双轨对照，近 {len(pb_rows)} 条）\n")
+        if pb_track.get("total_evaluated", 0) > 0:
+            print(
+                f"- **已到期统计 ({pb_track['total_evaluated']} 笔)**: "
+                f"纯量化 80%命中率 **{pb_track['quant_hit_80_pct']:.1f}%** (平均Winkler={pb_track.get('quant_avg_winkler', 'N/A')}) | "
+                f"PM融合 80%命中率 **{pb_track['fused_hit_80_pct']:.1f}%** (平均Winkler={pb_track.get('fused_avg_winkler', 'N/A')}) | "
+                f"平均PM权重 **{pb_track.get('avg_pm_weight_pct', 0.0):.1f}%**\n"
+            )
+        print("| 预测日 | 周期 | 基准价 | 纯量化 80%区间 | PM融合 80%区间 | PM权重 | 口径 | 实际高低 | 核验(量化/融合) |")
+        print("|--------|------|--------|----------------|----------------|--------|------|----------|-----------------|")
+        for pb in pb_rows:
+            pm_pct = f"{float(pb['pm_weight'] or 0.0) * 100.0:.1f}%"
+            q_rng = f"{pb['quant_lower_80']}–{pb['quant_upper_80']}"
+            f_rng = f"{pb['fused_lower_80']}–{pb['fused_upper_80']}"
+            if pb.get("evaluated_at"):
+                act_rng = f"{pb['actual_low']}–{pb['actual_high']}"
+                hit_str = f"{'✅' if pb.get('quant_hit_80') else '❌'}/{'✅' if pb.get('fused_hit_80') else '❌'}"
+            else:
+                act_rng = "待到期"
+                hit_str = "待核验"
+            print(
+                f"| {pb['pred_date']} | {pb['horizon_days']}日 | {pb['current_price']} | {q_rng} | {f_rng} | {pm_pct} | {pb.get('pm_scope', '')} | {act_rng} | {hit_str} |"
+            )
+    return 0
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    codes: list[str] = []
+    for raw in args.codes:
+        codes.extend([c.strip() for c in raw.split(",") if c.strip()])
+    horizons = tuple(int(x.strip()) for x in str(args.horizons).split(",") if x.strip().isdigit()) or (1, 5, 20)
+
+    out_list = []
+    for i, raw_code in enumerate(codes):
+        bundle = fetch_stock_bundle(raw_code, days=args.days)
+        bt = backtest_price_bounds(
+            bundle["df"],
+            bundle["code"],
+            market=bundle["market"],
+            stock_name=bundle["stock_name"],
+            horizons=horizons,
+        )
+        bt["stock_name"] = bundle["stock_name"]
+        out_list.append(bt)
+
+        if not args.json:
+            if i > 0:
+                print("\n" + "=" * 60 + "\n")
+            print(f"# 📊 {bundle['stock_name']} ({bundle['code']}) RACPE 价格上下限 Walk-Forward 回测")
+            if not bt.get("sufficient_data"):
+                print(f"- {bt.get('reason', '数据不足')}")
+                continue
+            print(f"- **回测样本**: {bt['bars']} 根日线 | 市场: `{bt['market']}`\n")
+            print("| 周期 | 评估窗口数 | RACPE 80%命中 | RACPE 95%命中 | RACPE 80%均宽 | RACPE Winkler | BOLL命中 / Winkler | 2xATR命中 / Winkler |")
+            print("|------|-----------|---------------|---------------|---------------|---------------|--------------------|---------------------|")
+            for h_int in horizons:
+                h_res = (bt.get("horizons") or {}).get(str(h_int))
+                if not h_res:
+                    continue
+                rc = h_res["racpe"]
+                bl = h_res["boll_baseline"]
+                at = h_res["atr_2x_baseline"]
+                print(
+                    f"| **{h_int}日** | {h_res['n_eval']} | **{rc['coverage_80_pct']:.1f}%** | **{rc['coverage_95_pct']:.1f}%** | "
+                    f"{rc['avg_width_80_pct']:.2f}% | **{rc['winkler_80']:.2f}** | "
+                    f"{bl['coverage_pct']:.1f}% / {bl['winkler_80']:.2f} | "
+                    f"{at['coverage_pct']:.1f}% / {at['winkler_80']:.2f} |"
+                )
+
+    if args.json:
+        print(json.dumps(out_list[0] if len(out_list) == 1 else out_list, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -289,7 +375,7 @@ def main() -> int:
         default="auto",
         help="Strategy selection: 'auto' (default, auto-match optimal from 20 strategies), 'none' (disable), or strategy name/Chinese alias",
     )
-    p_ctx.add_argument("--days", type=int, default=120, help="K-line history length (default: 120)")
+    p_ctx.add_argument("--days", type=int, default=300, help="K-line history length (default: 300)")
     p_ctx.add_argument("--bias-threshold", type=float, default=5.0, help="MA5 bias threshold %% (default: 5.0)")
     p_ctx.add_argument("--no-polymarket", action="store_true", help="Disable default Polymarket odds lookup")
     p_ctx.add_argument("--pm-keywords", default=None, help="Extra comma-separated Polymarket keywords (e.g. 'Jensen Huang,Vera Rubin')")
@@ -319,7 +405,7 @@ def main() -> int:
     p_mat = sub.add_parser("match", help="Auto-match optimal trading strategy rankings for given stock code(s)")
     p_mat.add_argument("codes", nargs="+", help="Stock codes (e.g. 600519 hk00700 NVDA)")
     p_mat.add_argument("--top", type=int, default=5, help="Show top N candidate strategies (default: 5)")
-    p_mat.add_argument("--days", type=int, default=120, help="K-line history length (default: 120)")
+    p_mat.add_argument("--days", type=int, default=300, help="K-line history length (default: 300)")
     p_mat.add_argument("--bias-threshold", type=float, default=5.0, help="MA5 bias threshold %% (default: 5.0)")
     p_mat.add_argument("--no-polymarket", action="store_true", help="Disable default Polymarket odds lookup")
     p_mat.add_argument("--pm-keywords", default=None, help="Extra comma-separated Polymarket keywords")
@@ -328,10 +414,17 @@ def main() -> int:
     p_mat.add_argument("--json", action="store_true", help="Output structured JSON")
     p_mat.set_defaults(func=cmd_match)
 
-    p_his = sub.add_parser("history", help="Query historical analysis records")
+    p_his = sub.add_parser("history", help="Query historical analysis & dual-track price bound records")
     p_his.add_argument("code", help="Stock code")
     p_his.add_argument("--limit", type=int, default=10)
     p_his.set_defaults(func=cmd_history)
+
+    p_bt = sub.add_parser("backtest", help="Walk-forward backtest RACPE price bounds vs BOLL and 2xATR baselines")
+    p_bt.add_argument("codes", nargs="+", help="Stock codes (e.g. MU 300308 NVDA)")
+    p_bt.add_argument("--days", type=int, default=400, help="K-line history length for backtest (default: 400)")
+    p_bt.add_argument("--horizons", default="1,5,20", help="Comma-separated horizons in trading days (default: 1,5,20)")
+    p_bt.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_bt.set_defaults(func=cmd_backtest)
 
     p_not = sub.add_parser("notify", help="Push a Markdown/text report to WeCom webhook")
     p_not.add_argument("--file", "-f", default=None, help="Markdown report file path (or read stdin)")

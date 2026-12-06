@@ -27,10 +27,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+import yaml
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+PROXY_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "pm_proxies.yaml"
 
 GAMMA_SEARCH_URL = "https://gamma-api.polymarket.com/public-search"
 HTTP_HEADERS = {
@@ -259,6 +261,88 @@ _RISK_KEYWORDS = (
     "below", "under", "less than", "<$", "miss", "cut",
 )
 
+_PRICE_LADDER_KEYWORDS = (
+    "what will", "hit", "close above", "close below", "finish above",
+    "market cap", "above $", "below $", "under $", "over $",
+)
+
+
+def load_pm_proxy_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load supply-chain and asset proxy mappings from config/pm_proxies.yaml."""
+    path = Path(config_path) if config_path else PROXY_CONFIG_PATH
+    if not path.exists():
+        return {"stock_proxies": {}, "industry_rules": []}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            return {"stock_proxies": {}, "industry_rules": []}
+        return {
+            "stock_proxies": data.get("stock_proxies") or {},
+            "industry_rules": data.get("industry_rules") or [],
+        }
+    except Exception as exc:
+        logger.warning("Failed to load pm_proxies.yaml: %s", exc)
+        return {"stock_proxies": {}, "industry_rules": []}
+
+
+def _keyword_matches(text_lower: str, keyword: str) -> bool:
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return False
+    if re.fullmatch(r"[a-z0-9 _-]+", kw):
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text_lower))
+    return kw in text_lower
+
+
+def resolve_supply_chain_proxies(
+    code: str,
+    stock_name: str,
+    market: str,
+    realtime: Optional[Dict[str, Any]] = None,
+    config_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Resolve Polymarket supply-chain / commodity / crypto proxy configuration for a stock.
+    Priority: explicit stock_proxies[canonical_code] -> industry_rules keyword match.
+    """
+    cfg = load_pm_proxy_config(config_path)
+    stock_proxies = cfg.get("stock_proxies") or {}
+    key = (code or "").upper().strip()
+    candidates = [key]
+    m_cn = re.match(r"^(?:SH|SZ|BJ)(\d{6})$", key)
+    if m_cn:
+        candidates.append(m_cn.group(1))
+
+    for cand in candidates:
+        spec = stock_proxies.get(cand)
+        if isinstance(spec, dict) and spec.get("proxies"):
+            return {
+                "source": "stock_map",
+                "theme": str(spec.get("theme") or "产业链代理"),
+                "mode": str(spec.get("mode") or "fallback").lower(),
+                "proxies": list(spec.get("proxies") or []),
+            }
+
+    rt = realtime or {}
+    search_blob = " ".join(
+        str(x) for x in (stock_name, rt.get("industry"), rt.get("sector")) if x
+    ).lower()
+    if not search_blob.strip():
+        return None
+
+    for rule in cfg.get("industry_rules") or []:
+        if not isinstance(rule, dict) or not rule.get("proxies"):
+            continue
+        kws = rule.get("keywords") or []
+        if any(_keyword_matches(search_blob, str(kw)) for kw in kws):
+            return {
+                "source": f"industry_rule:{rule.get('id', 'auto')}",
+                "theme": str(rule.get("theme") or "行业代理"),
+                "mode": str(rule.get("mode") or "fallback").lower(),
+                "proxies": list(rule.get("proxies") or []),
+            }
+    return None
+
 
 def _clean_company_name(name: str) -> str:
     cleaned = _CORP_SUFFIX_RE.sub("", name or "")
@@ -393,9 +477,11 @@ def _extract_event_card(
     scope: str = "stock",
     macro_tag: Optional[str] = None,
     match_terms: Optional[List[str]] = None,
+    proxy_meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Convert a raw Gamma API event into a clean, percentage-focused summary card.
+    Retains top-3 display `outcomes` plus un-truncated `all_outcomes` & market quality fields.
     Returns None if the event is closed or has no live priced outcomes.
     """
     if event.get("closed"):
@@ -430,7 +516,19 @@ def _extract_event_card(
         d1 = _safe_float(m.get("oneDayPriceChange"))
         d7 = _safe_float(m.get("oneWeekPriceChange"))
         d30 = _safe_float(m.get("oneMonthPriceChange"))
-        vol = _safe_float(m.get("volume")) or 0.0
+        liq = _safe_float(m.get("liquidityNum"))
+        if liq is None:
+            liq = _safe_float(m.get("liquidity"))
+        vol24 = _safe_float(m.get("volume24hr"))
+        vol_num = _safe_float(m.get("volumeNum"))
+        if vol_num is None:
+            vol_num = _safe_float(m.get("volume"))
+        vol = vol_num or 0.0
+        best_bid = _safe_float(m.get("bestBid"))
+        best_ask = _safe_float(m.get("bestAsk"))
+        spread = _safe_float(m.get("spread"))
+        if spread is None and best_bid is not None and best_ask is not None and best_ask >= best_bid:
+            spread = round(best_ask - best_bid, 4)
         end_raw = str(m.get("endDate") or event.get("endDate") or "")[:10]
 
         if yes_idx is not None:
@@ -446,6 +544,12 @@ def _extract_event_card(
                 "delta_1w_pts": round(d7 * 100.0, 1) if d7 is not None else None,
                 "delta_1m_pts": round(d30 * 100.0, 1) if d30 is not None else None,
                 "end_date": end_raw,
+                "liquidity": round(liq, 2) if liq is not None else None,
+                "volume_24h": round(vol24, 2) if vol24 is not None else None,
+                "volume": round(vol_num, 2) if vol_num is not None else None,
+                "spread": round(spread, 4) if spread is not None else None,
+                "best_bid": round(best_bid, 4) if best_bid is not None else None,
+                "best_ask": round(best_ask, 4) if best_ask is not None else None,
                 "_vol": vol,
             })
         else:
@@ -462,6 +566,12 @@ def _extract_event_card(
                 "delta_1w_pts": round(d7 * 100.0, 1) if d7 is not None else None,
                 "delta_1m_pts": round(d30 * 100.0, 1) if d30 is not None else None,
                 "end_date": end_raw,
+                "liquidity": round(liq, 2) if liq is not None else None,
+                "volume_24h": round(vol24, 2) if vol24 is not None else None,
+                "volume": round(vol_num, 2) if vol_num is not None else None,
+                "spread": round(spread, 4) if spread is not None else None,
+                "best_bid": round(best_bid, 4) if best_bid is not None else None,
+                "best_ask": round(best_ask, 4) if best_ask is not None else None,
                 "_vol": vol,
             })
 
@@ -471,6 +581,8 @@ def _extract_event_card(
     # Prefer live outcomes (not already ~0% or ~100% settled); fall back to all if needed
     live = [o for o in candidate_outcomes if 1.0 <= o["prob_pct"] <= 98.5]
     pool = live if live else candidate_outcomes
+    live_ladder = [o for o in candidate_outcomes if 0.5 <= o["prob_pct"] <= 99.5]
+    ladder_pool = live_ladder if live_ladder else candidate_outcomes
 
     # If the event is a multi-entity race (e.g., "Largest Company end of Dec 2026" or
     # "Which AI companies get a credit downgrade"), always keep the target entity's own outcome first,
@@ -492,6 +604,17 @@ def _extract_event_card(
         if len(selected) >= 3:
             break
 
+    ladder_sorted = sorted(ladder_pool, key=lambda x: x["prob_pct"], reverse=True)
+    all_selected: List[Dict[str, Any]] = []
+    seen_all = set()
+    for o in focused + ladder_sorted:
+        sig = (o["label"], o["question"])
+        if sig not in seen_all:
+            seen_all.add(sig)
+            all_selected.append(o)
+        if len(all_selected) >= 40:
+            break
+
     # Skip expired events
     close_date = str(event.get("endDate") or selected[0].get("end_date") or "")[:10]
     if close_date:
@@ -503,9 +626,21 @@ def _extract_event_card(
             pass
 
     total_vol = _safe_float(event.get("volume")) or sum(o["_vol"] for o in candidate_outcomes)
-    clean_outcomes = [{k: v for k, v in o.items() if k != "_vol"} for o in selected]
+    ev_liq = _safe_float(event.get("liquidity"))
+    if ev_liq is None:
+        sub_liqs = [o["liquidity"] for o in candidate_outcomes if o.get("liquidity") is not None]
+        ev_liq = sum(sub_liqs) if sub_liqs else None
+    ev_vol24 = _safe_float(event.get("volume24hr"))
+    if ev_vol24 is None:
+        sub_v24 = [o["volume_24h"] for o in candidate_outcomes if o.get("volume_24h") is not None]
+        ev_vol24 = sum(sub_v24) if sub_v24 else None
 
-    return {
+    clean_outcomes = [{k: v for k, v in o.items() if k != "_vol"} for o in selected]
+    clean_all_outcomes = [{k: v for k, v in o.items() if k != "_vol"} for o in all_selected]
+    q_blob = " ".join(f"{title} {o.get('question', '')}" for o in clean_outcomes).lower()
+    is_gossip = any(g in q_blob for g in _GOSSIP_KEYWORDS)
+
+    card: Dict[str, Any] = {
         "slug": slug,
         "title": title,
         "url": f"https://polymarket.com/event/{slug}",
@@ -513,11 +648,19 @@ def _extract_event_card(
         "scope": scope,
         "macro_tag": macro_tag,
         "outcomes": clean_outcomes,
+        "all_outcomes": clean_all_outcomes,
+        "event_liquidity": round(ev_liq, 2) if ev_liq is not None else None,
+        "event_volume_24h": round(ev_vol24, 2) if ev_vol24 is not None else None,
+        "event_volume": round(total_vol, 2) if total_vol is not None else None,
+        "is_gossip": is_gossip,
         "_rank_vol": total_vol,
     }
+    if proxy_meta:
+        card["proxy_meta"] = dict(proxy_meta)
+    return card
 
 
-def _detect_risk_flags(markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _detect_risk_flags(markets: List[Dict[str, Any]], target_scope: str = "stock") -> List[Dict[str, Any]]:
     """
     Identify high-signal risk events from Polymarket odds:
     - Downside/risk market with prob >= 50%, OR
@@ -525,7 +668,7 @@ def _detect_risk_flags(markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     flags: List[Dict[str, Any]] = []
     for m in markets:
-        if m.get("scope") != "stock":
+        if m.get("scope") != target_scope:
             continue
         title_l = m["title"].lower()
         for o in m.get("outcomes") or []:
@@ -544,15 +687,89 @@ def _detect_risk_flags(markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 reasons.append(f"单日异动 +{d1:.1f} pct")
 
             if reasons and is_risk_topic:
-                flags.append({
+                flag: Dict[str, Any] = {
                     "title": m["title"],
                     "outcome": o["label"],
                     "prob_pct": prob,
                     "reason": "，".join(reasons),
                     "url": m["url"],
-                })
+                }
+                if m.get("proxy_meta"):
+                    flag["proxy_name"] = m["proxy_meta"].get("proxy_name")
+                flags.append(flag)
                 break
     return flags
+
+
+def _is_price_ladder_event(title: str, questions: str = "") -> bool:
+    blob = f"{title} {questions}".lower()
+    return any(k in blob for k in _PRICE_LADDER_KEYWORDS)
+
+
+def _fetch_proxy_cards(
+    proxy_spec: Dict[str, Any],
+    seen_slugs: set[str],
+    limit_total: int = 4,
+) -> List[Dict[str, Any]]:
+    """Fetch Polymarket cards for configured supply-chain / commodity / crypto proxies."""
+    proxy_cards: List[Dict[str, Any]] = []
+    theme = str(proxy_spec.get("theme") or "产业链代理")
+    for proxy in proxy_spec.get("proxies") or []:
+        query = str(proxy.get("query") or "").strip()
+        if not query:
+            continue
+        aliases = [str(a).strip() for a in (proxy.get("aliases") or [proxy.get("name", "")]) if str(a).strip()]
+        prefer_ladder = bool(proxy.get("prefer_price_ladder", True))
+
+        raw_events = _gamma_public_search(query, limit=8)
+        has_ladder = any(_is_price_ladder_event(str(ev.get("title") or "")) for ev in raw_events)
+        if prefer_ladder and not has_ladder and "hit" not in query.lower() and "price" not in query.lower():
+            raw_events = list(raw_events) + list(_gamma_public_search(f"{query} hit", limit=6))
+
+        proxy_meta = {
+            "proxy_name": str(proxy.get("name") or query),
+            "proxy_theme": theme,
+            "yf_ticker": proxy.get("yf_ticker"),
+            "base_beta": float(proxy.get("base_beta", 0.35)),
+            "direction": int(proxy.get("direction", 1)),
+            "prefer_price_ladder": prefer_ladder,
+        }
+
+        per_proxy: List[Tuple[Tuple[int, float], Dict[str, Any]]] = []
+        local_seen = set(seen_slugs)
+        for ev in raw_events:
+            slug = str(ev.get("slug") or "")
+            if not slug or slug in local_seen:
+                continue
+            title_text = str(ev.get("title") or "")
+            q_text = " ".join(
+                f"{m.get('question', '')} {m.get('groupItemTitle', '')}"
+                for m in (ev.get("markets") or [])[:12]
+            )
+            if aliases and not _matches_any_term(f"{title_text} {q_text}", aliases):
+                continue
+            card = _extract_event_card(
+                ev,
+                scope="supply_chain_proxy",
+                macro_tag=f"代理:{proxy_meta['proxy_name']}",
+                match_terms=aliases,
+                proxy_meta=proxy_meta,
+            )
+            if not card or card.get("is_gossip"):
+                continue
+            local_seen.add(slug)
+            is_lad = 1 if (prefer_ladder and _is_price_ladder_event(title_text, q_text)) else 0
+            vol_rank = float(card.get("event_liquidity") or card.get("_rank_vol") or 0.0)
+            per_proxy.append(((is_lad, vol_rank), card))
+
+        per_proxy.sort(key=lambda item: item[0], reverse=True)
+        for _, card in per_proxy[:2]:
+            seen_slugs.add(card["slug"])
+            card.pop("_rank_vol", None)
+            proxy_cards.append(card)
+            if len(proxy_cards) >= limit_total:
+                return proxy_cards
+    return proxy_cards
 
 
 def fetch_polymarket_signals(
@@ -560,12 +777,16 @@ def fetch_polymarket_signals(
     stock_name: str,
     market: str,
     extra_keywords: Optional[List[str]] = None,
-    max_markets: int = 6,
+    max_markets: int = 8,
     allow_macro_fallback: bool = True,
+    realtime: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Layer A: Fetch live Polymarket prediction odds for a stock (0 ScrapeCreators credits).
-    Falls back to 2-3 macro benchmark markets when the stock has no direct Polymarket events.
+    Supports three scopes:
+    - "stock": Direct stock prediction markets (plus optional auxiliary_proxy_markets when configured)
+    - "supply_chain_proxy": CN/HK/global supply-chain or commodity proxy markets + macro backdrop
+    - "macro_fallback": Pure macro benchmark markets
     """
     entity = resolve_entity_queries(code, stock_name, market, extra_keywords=extra_keywords)
     match_terms = list(dict.fromkeys(entity["aliases"] + entity["related"]))
@@ -575,6 +796,22 @@ def fetch_polymarket_signals(
     for term in entity["search_terms"]:
         events = _gamma_public_search(term, limit=15)
         for ev in events:
+            slug = str(ev.get("slug") or "")
+            if slug and slug not in raw_by_slug:
+                raw_by_slug[slug] = ev
+
+    # Targeted price-ladder recall if initial search returned no "hit" ladder markets
+    has_hit_ladder = any(
+        "hit" in str(ev.get("title") or "").lower()
+        and _matches_any_term(str(ev.get("title") or ""), match_terms)
+        for ev in raw_by_slug.values()
+    )
+    if (
+        not has_hit_ladder
+        and entity.get("primary")
+        and re.search(r"[A-Za-z]{2,}", str(entity["primary"]))
+    ):
+        for ev in _gamma_public_search(f"{entity['primary']} hit", limit=10):
             slug = str(ev.get("slug") or "")
             if slug and slug not in raw_by_slug:
                 raw_by_slug[slug] = ev
@@ -597,12 +834,15 @@ def fetch_polymarket_signals(
         title_l = card["title"].lower()
         q_l = " ".join(o.get("question", "").lower() for o in card.get("outcomes") or [])
         full_l = f"{title_l} {q_l}"
-        is_gossip = any(g in full_l for g in _GOSSIP_KEYWORDS)
+        is_gossip = bool(card.get("is_gossip")) or any(g in full_l for g in _GOSSIP_KEYWORDS)
         names_company = _matches_any_term(f"{card['title']} {q_l}", entity["aliases"])
+        is_price_or_mcap = _is_price_ladder_event(title_l, q_l)
         is_finance = any(k in full_l for k in _FINANCE_BOOST_KEYWORDS)
         tier = 0
         if is_gossip:
             tier = -2
+        elif names_company and is_price_or_mcap:
+            tier = 4
         elif names_company and is_finance:
             tier = 3
         elif names_company:
@@ -612,24 +852,36 @@ def fetch_polymarket_signals(
         return (tier, float(card.get("_rank_vol", 0.0)))
 
     stock_cards.sort(key=_stock_relevance_score, reverse=True)
-    # Drop pure personal gossip cards whenever we already have >= 4 corporate/financial markets
+    # Drop personal gossip cards whenever we have non-gossip corporate/price markets
     non_gossip = [c for c in stock_cards if _stock_relevance_score(c)[0] >= 0]
-    if len(non_gossip) >= 4:
+    if non_gossip:
         stock_cards = non_gossip
     stock_cards = stock_cards[:max_markets]
     for c in stock_cards:
         c.pop("_rank_vol", None)
 
     scope_used = "stock"
+    proxy_theme: Optional[str] = None
     markets_out = stock_cards
+    auxiliary_proxy_markets: List[Dict[str, Any]] = []
 
-    # Macro fallback when no direct stock-level markets exist (e.g., A-shares / HK small-caps)
-    if not markets_out and allow_macro_fallback:
-        scope_used = "macro_fallback"
+    proxy_spec = resolve_supply_chain_proxies(code, stock_name, market, realtime=realtime)
+
+    if markets_out:
+        if proxy_spec and proxy_spec.get("mode") == "augment":
+            seen = {c["slug"] for c in markets_out}
+            auxiliary_proxy_markets = _fetch_proxy_cards(proxy_spec, seen_slugs=seen, limit_total=3)
+            proxy_theme = proxy_spec.get("theme")
+    elif allow_macro_fallback:
+        seen_slugs: set[str] = set()
+        proxy_cards: List[Dict[str, Any]] = []
+        if proxy_spec:
+            proxy_cards = _fetch_proxy_cards(proxy_spec, seen_slugs=seen_slugs, limit_total=4)
+
         macro_queries = MACRO_FALLBACK_QUERIES.get(market, MACRO_FALLBACK_QUERIES["default"])
         macro_cards: List[Dict[str, Any]] = []
-        seen_slugs = set()
-        for q, tag in macro_queries:
+        macro_limit = 2 if proxy_cards else len(macro_queries)
+        for q, tag in macro_queries[:macro_limit]:
             evs = _gamma_public_search(q, limit=5)
             ranked: List[Dict[str, Any]] = []
             for ev in evs:
@@ -645,17 +897,28 @@ def fetch_polymarket_signals(
                 seen_slugs.add(best["slug"])
                 best.pop("_rank_vol", None)
                 macro_cards.append(best)
-        markets_out = macro_cards
 
-    risk_flags = _detect_risk_flags(markets_out)
+        if proxy_cards:
+            scope_used = "supply_chain_proxy"
+            proxy_theme = proxy_spec.get("theme") if proxy_spec else None
+            markets_out = proxy_cards + macro_cards
+        else:
+            scope_used = "macro_fallback"
+            markets_out = macro_cards
+
+    risk_flags = _detect_risk_flags(markets_out, target_scope="stock")
+    proxy_risk_flags = _detect_risk_flags(markets_out + auxiliary_proxy_markets, target_scope="supply_chain_proxy")
 
     return {
         "enabled": True,
-        "scope": scope_used,  # "stock" | "macro_fallback"
+        "scope": scope_used,  # "stock" | "supply_chain_proxy" | "macro_fallback"
+        "proxy_theme": proxy_theme,
         "query_terms": entity["search_terms"],
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "markets": markets_out,
+        "auxiliary_proxy_markets": auxiliary_proxy_markets,
         "risk_flags": risk_flags,
+        "proxy_risk_flags": proxy_risk_flags,
         "errors": errors,
     }
 

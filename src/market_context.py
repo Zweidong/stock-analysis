@@ -230,6 +230,33 @@ def is_cn_etf(canonical_code: str) -> bool:
     return canonical_code.isdigit() and len(canonical_code) == 6 and canonical_code.startswith(("51", "52", "56", "58", "15", "16"))
 
 
+def get_daily_price_limit_pct(canonical_code: str, market: str, stock_name: str = "") -> Optional[float]:
+    """Return daily price limit ratio (e.g. 0.10 for +/-10%) or None if unlimited."""
+    mkt = (market or "").lower().strip()
+    code = (canonical_code or "").upper().strip()
+    name_upper = (stock_name or "").upper()
+
+    if mkt == "cn":
+        if "ST" in name_upper:
+            return 0.05
+        if code.startswith(("30", "688", "689")):
+            return 0.20
+        if code.startswith(("4", "8", "92")):
+            return 0.30
+        if is_cn_etf(code):
+            if code.startswith(("588", "589", "159915", "159949", "159601")):
+                return 0.20
+            return 0.10
+        return 0.10
+    if mkt == "tw":
+        return 0.10
+    if mkt == "kr":
+        return 0.30
+    if mkt in ("hk", "us", "jp", "au"):
+        return None
+    return None
+
+
 def get_market_role(stock_code: str) -> str:
     return MARKET_ROLES.get(detect_market(stock_code), "A 股")
 

@@ -73,7 +73,7 @@ def _normalize_kline_df(df: pd.DataFrame) -> pd.DataFrame:
 # 1. Tencent Direct Fetcher (A-share / HK fast & free)
 # ============================================================
 
-def fetch_kline_tencent(canonical_code: str, market: str, days: int = 120) -> Tuple[pd.DataFrame, str]:
+def fetch_kline_tencent(canonical_code: str, market: str, days: int = 300) -> Tuple[pd.DataFrame, str]:
     symbol = to_tencent_symbol(canonical_code, market)
     if not symbol or market not in ("cn", "hk"):
         return pd.DataFrame(), ""
@@ -179,11 +179,11 @@ def fetch_realtime_tencent(canonical_code: str, market: str) -> Dict[str, Any]:
 # 2. YFinance Fetcher (US / HK / JP / KR / TW / AU & CN fallback)
 # ============================================================
 
-def fetch_kline_yfinance(canonical_code: str, market: str, days: int = 120) -> Tuple[pd.DataFrame, str]:
+def fetch_kline_yfinance(canonical_code: str, market: str, days: int = 300) -> Tuple[pd.DataFrame, str]:
     import yfinance as yf
 
     yf_sym = to_yfinance_symbol(canonical_code, market)
-    period = "1y" if days <= 240 else "2y"
+    period = "1y" if days <= 200 else "2y"
     ticker = yf.Ticker(yf_sym)
     hist = ticker.history(period=period, auto_adjust=True)
     if hist is None or hist.empty:
@@ -277,6 +277,8 @@ def fetch_yfinance_details(canonical_code: str, market: str) -> Tuple[Dict[str, 
             "roe_pct": roe,
             "debt_to_equity": _safe_float(info.get("debtToEquity")),
             "analyst_target_mean": _safe_float(info.get("targetMeanPrice")),
+            "analyst_target_high": _safe_float(info.get("targetHighPrice")),
+            "analyst_target_low": _safe_float(info.get("targetLowPrice")),
             "recommendation_key": info.get("recommendationKey"),
         },
         "dividend": {
@@ -292,7 +294,7 @@ def fetch_yfinance_details(canonical_code: str, market: str) -> Tuple[Dict[str, 
 # 3. AkShare / Baostock Fetchers (A-share fallback + Chip/Flow)
 # ============================================================
 
-def fetch_kline_akshare(canonical_code: str, market: str, days: int = 120) -> Tuple[pd.DataFrame, str]:
+def fetch_kline_akshare(canonical_code: str, market: str, days: int = 300) -> Tuple[pd.DataFrame, str]:
     import akshare as ak
 
     if market != "cn":
@@ -319,7 +321,7 @@ def fetch_kline_akshare(canonical_code: str, market: str, days: int = 120) -> Tu
     return _normalize_kline_df(df).tail(days).reset_index(drop=True), "AkShare(Eastmoney)"
 
 
-def fetch_kline_baostock(canonical_code: str, market: str, days: int = 120) -> Tuple[pd.DataFrame, str]:
+def fetch_kline_baostock(canonical_code: str, market: str, days: int = 300) -> Tuple[pd.DataFrame, str]:
     if market != "cn" or is_cn_etf(canonical_code):
         return pd.DataFrame(), ""
     import baostock as bs
@@ -434,7 +436,7 @@ def fetch_cn_capital_flow(canonical_code: str) -> Optional[Dict[str, Any]]:
 # 4. Unified Multi-Source Stock Data Bundle
 # ============================================================
 
-def fetch_stock_bundle(raw_code: str, days: int = 120) -> Dict[str, Any]:
+def fetch_stock_bundle(raw_code: str, days: int = 300) -> Dict[str, Any]:
     """
     Fetch complete OHLCV history, realtime quote, fundamentals, chip, and capital flow
     using multi-source automatic fallback.

@@ -13,6 +13,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
+import pandas as pd
+
+from src.price_bounds import compute_log_winkler_score
+
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "stock_analysis.db"
 
@@ -75,6 +79,46 @@ class HistoryStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pm_code_slug_time ON polymarket_snapshots(code, event_slug, captured_at DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS price_bound_predictions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    market TEXT,
+                    pred_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    horizon_days INTEGER NOT NULL,
+                    current_price REAL NOT NULL,
+                    quant_lower_80 REAL NOT NULL,
+                    quant_upper_80 REAL NOT NULL,
+                    quant_lower_95 REAL NOT NULL,
+                    quant_upper_95 REAL NOT NULL,
+                    fused_lower_80 REAL NOT NULL,
+                    fused_upper_80 REAL NOT NULL,
+                    fused_lower_95 REAL NOT NULL,
+                    fused_upper_95 REAL NOT NULL,
+                    pm_weight REAL,
+                    pm_scope TEXT,
+                    regime TEXT,
+                    calibration_mode TEXT,
+                    pm_ladder_json TEXT,
+                    evaluated_at TEXT,
+                    target_end_date TEXT,
+                    actual_high REAL,
+                    actual_low REAL,
+                    actual_close REAL,
+                    quant_hit_80 INTEGER,
+                    quant_hit_95 INTEGER,
+                    fused_hit_80 INTEGER,
+                    fused_hit_95 INTEGER,
+                    quant_winkler_80 REAL,
+                    fused_winkler_80 REAL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pb_code_date_h ON price_bound_predictions(code, pred_date DESC, horizon_days)"
             )
 
     def save_result(self, payload: Dict[str, Any], strategy_name: str = "default") -> int:
@@ -191,3 +235,245 @@ class HistoryStore:
                 (code, limit),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def save_price_bound_predictions(
+        self,
+        code: str,
+        market: str,
+        price_bounds: Optional[Dict[str, Any]],
+        regime: str = "",
+    ) -> int:
+        """Persist dual-track (pure-quant vs PM-fused) price bound predictions safely per date/horizon."""
+        if not price_bounds or not price_bounds.get("sufficient_data"):
+            return 0
+        horizons = price_bounds.get("horizons") or {}
+        if not horizons:
+            return 0
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pred_date = str(price_bounds.get("asof_date") or now[:10])[:10]
+        pm_scope = str(price_bounds.get("pm_scope") or "none")
+        saved = 0
+
+        with self._connect() as conn:
+            for h_key, h_data in horizons.items():
+                if not isinstance(h_data, dict):
+                    continue
+                try:
+                    h_days = int(h_data.get("horizon_days") or h_key)
+                except (TypeError, ValueError):
+                    continue
+                qb = h_data.get("quant_bounds") or {}
+                fb = h_data.get("fused_bounds") or h_data
+                cur_p = float(h_data.get("current_price") or price_bounds.get("current_price") or 0.0)
+                if cur_p <= 0:
+                    continue
+                q_l80 = float(qb.get("lower_80") or fb.get("lower_80") or 0.0)
+                q_u80 = float(qb.get("upper_80") or fb.get("upper_80") or 0.0)
+                q_l95 = float(qb.get("lower_95") or fb.get("lower_95") or 0.0)
+                q_u95 = float(qb.get("upper_95") or fb.get("upper_95") or 0.0)
+                f_l80 = float(fb.get("lower_80") or q_l80)
+                f_u80 = float(fb.get("upper_80") or q_u80)
+                f_l95 = float(fb.get("lower_95") or q_l95)
+                f_u95 = float(fb.get("upper_95") or q_u95)
+                pm_weight = float(h_data.get("pm_weight") or 0.0)
+                cal_mode = str(h_data.get("calibration_mode") or "")
+                ladder_json = json.dumps(
+                    {
+                        "pm_tier": h_data.get("pm_tier"),
+                        "pm_implied_bounds": h_data.get("pm_implied_bounds"),
+                        "used_markets": h_data.get("pm_used_markets"),
+                        "structural_anchors": h_data.get("structural_anchors"),
+                    },
+                    ensure_ascii=False,
+                )
+
+                existing = conn.execute(
+                    """
+                    SELECT id, evaluated_at FROM price_bound_predictions
+                    WHERE code = ? AND pred_date = ? AND horizon_days = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (str(code), pred_date, h_days),
+                ).fetchone()
+
+                if existing is not None:
+                    if existing["evaluated_at"] is not None:
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE price_bound_predictions
+                        SET market = ?, created_at = ?, current_price = ?,
+                            quant_lower_80 = ?, quant_upper_80 = ?, quant_lower_95 = ?, quant_upper_95 = ?,
+                            fused_lower_80 = ?, fused_upper_80 = ?, fused_lower_95 = ?, fused_upper_95 = ?,
+                            pm_weight = ?, pm_scope = ?, regime = ?, calibration_mode = ?, pm_ladder_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            str(market), now, cur_p,
+                            q_l80, q_u80, q_l95, q_u95,
+                            f_l80, f_u80, f_l95, f_u95,
+                            pm_weight, pm_scope, str(regime), cal_mode, ladder_json,
+                            int(existing["id"]),
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO price_bound_predictions (
+                            code, market, pred_date, created_at, horizon_days, current_price,
+                            quant_lower_80, quant_upper_80, quant_lower_95, quant_upper_95,
+                            fused_lower_80, fused_upper_80, fused_lower_95, fused_upper_95,
+                            pm_weight, pm_scope, regime, calibration_mode, pm_ladder_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(code), str(market), pred_date, now, h_days, cur_p,
+                            q_l80, q_u80, q_l95, q_u95,
+                            f_l80, f_u80, f_l95, f_u95,
+                            pm_weight, pm_scope, str(regime), cal_mode, ladder_json,
+                        ),
+                    )
+                saved += 1
+        return saved
+
+    def evaluate_matured_predictions(self, code: str, df: Optional[pd.DataFrame]) -> int:
+        """Evaluate unevaluated predictions once H trading bars exist strictly after pred_date."""
+        if df is None or df.empty or "date" not in df.columns:
+            return 0
+        work = df.copy()
+        work["date"] = pd.to_datetime(work["date"]).dt.strftime("%Y-%m-%d")
+        for col in ("high", "low", "close"):
+            work[col] = pd.to_numeric(work[col], errors="coerce")
+        work = work.dropna(subset=["high", "low", "close"]).sort_values("date").reset_index(drop=True)
+        if work.empty:
+            return 0
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        evaluated_count = 0
+
+        with self._connect() as conn:
+            pending = conn.execute(
+                """
+                SELECT * FROM price_bound_predictions
+                WHERE code = ? AND evaluated_at IS NULL
+                ORDER BY pred_date ASC, horizon_days ASC
+                """,
+                (str(code),),
+            ).fetchall()
+
+            for row in pending:
+                pred_date = str(row["pred_date"])[:10]
+                h_days = int(row["horizon_days"])
+                after = work[work["date"] > pred_date]
+                if len(after) < h_days:
+                    continue
+                win = after.iloc[:h_days]
+                act_hi = float(win["high"].max())
+                act_lo = float(win["low"].min())
+                act_cl = float(win["close"].iloc[-1])
+                target_end = str(win["date"].iloc[-1])
+                ref_p = float(row["current_price"])
+
+                q_hit80 = 1 if (act_lo >= float(row["quant_lower_80"]) and act_hi <= float(row["quant_upper_80"])) else 0
+                q_hit95 = 1 if (act_lo >= float(row["quant_lower_95"]) and act_hi <= float(row["quant_upper_95"])) else 0
+                f_hit80 = 1 if (act_lo >= float(row["fused_lower_80"]) and act_hi <= float(row["fused_upper_80"])) else 0
+                f_hit95 = 1 if (act_lo >= float(row["fused_lower_95"]) and act_hi <= float(row["fused_upper_95"])) else 0
+
+                q_w80 = compute_log_winkler_score(
+                    ref_p, float(row["quant_lower_80"]), float(row["quant_upper_80"]), act_lo, act_hi, alpha=0.20
+                )
+                f_w80 = compute_log_winkler_score(
+                    ref_p, float(row["fused_lower_80"]), float(row["fused_upper_80"]), act_lo, act_hi, alpha=0.20
+                )
+
+                conn.execute(
+                    """
+                    UPDATE price_bound_predictions
+                    SET evaluated_at = ?, target_end_date = ?, actual_high = ?, actual_low = ?, actual_close = ?,
+                        quant_hit_80 = ?, quant_hit_95 = ?, fused_hit_80 = ?, fused_hit_95 = ?,
+                        quant_winkler_80 = ?, fused_winkler_80 = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        now, target_end, round(act_hi, 4), round(act_lo, 4), round(act_cl, 4),
+                        q_hit80, q_hit95, f_hit80, f_hit95, q_w80, f_w80, int(row["id"]),
+                    ),
+                )
+                evaluated_count += 1
+        return evaluated_count
+
+    def get_price_bound_history(self, code: str, limit: int = 15) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, code, market, pred_date, created_at, horizon_days, current_price,
+                       quant_lower_80, quant_upper_80, quant_lower_95, quant_upper_95,
+                       fused_lower_80, fused_upper_80, fused_lower_95, fused_upper_95,
+                       pm_weight, pm_scope, regime, calibration_mode,
+                       evaluated_at, target_end_date, actual_high, actual_low, actual_close,
+                       quant_hit_80, quant_hit_95, fused_hit_80, fused_hit_95,
+                       quant_winkler_80, fused_winkler_80
+                FROM price_bound_predictions
+                WHERE code = ?
+                ORDER BY pred_date DESC, horizon_days ASC, id DESC
+                LIMIT ?
+                """,
+                (str(code), limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_price_bound_track_record(self, code: str) -> Dict[str, Any]:
+        """Aggregate dual-track accuracy & Winkler scores for matured predictions of a stock."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT horizon_days, pm_weight, quant_hit_80, quant_hit_95,
+                       fused_hit_80, fused_hit_95, quant_winkler_80, fused_winkler_80
+                FROM price_bound_predictions
+                WHERE code = ? AND evaluated_at IS NOT NULL
+                """,
+                (str(code),),
+            ).fetchall()
+
+        if not rows:
+            return {"code": code, "total_evaluated": 0, "by_horizon": {}}
+
+        tot = len(rows)
+        q80 = sum(int(r["quant_hit_80"] or 0) for r in rows)
+        f80 = sum(int(r["fused_hit_80"] or 0) for r in rows)
+        q95 = sum(int(r["quant_hit_95"] or 0) for r in rows)
+        f95 = sum(int(r["fused_hit_95"] or 0) for r in rows)
+        qw_vals = [float(r["quant_winkler_80"]) for r in rows if r["quant_winkler_80"] is not None]
+        fw_vals = [float(r["fused_winkler_80"]) for r in rows if r["fused_winkler_80"] is not None]
+        pm_ws = [float(r["pm_weight"]) for r in rows if r["pm_weight"] is not None]
+
+        by_h: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            hk = str(r["horizon_days"])
+            by_h.setdefault(hk, {"count": 0, "q80": 0, "f80": 0})
+            by_h[hk]["count"] += 1
+            by_h[hk]["q80"] += int(r["quant_hit_80"] or 0)
+            by_h[hk]["f80"] += int(r["fused_hit_80"] or 0)
+
+        by_h_out = {
+            hk: {
+                "count": d["count"],
+                "quant_hit_80_pct": round(d["q80"] / d["count"] * 100.0, 1),
+                "fused_hit_80_pct": round(d["f80"] / d["count"] * 100.0, 1),
+            }
+            for hk, d in by_h.items()
+        }
+
+        return {
+            "code": code,
+            "total_evaluated": tot,
+            "quant_hit_80_pct": round(q80 / tot * 100.0, 1),
+            "fused_hit_80_pct": round(f80 / tot * 100.0, 1),
+            "quant_hit_95_pct": round(q95 / tot * 100.0, 1),
+            "fused_hit_95_pct": round(f95 / tot * 100.0, 1),
+            "quant_avg_winkler": round(sum(qw_vals) / len(qw_vals), 2) if qw_vals else None,
+            "fused_avg_winkler": round(sum(fw_vals) / len(fw_vals), 2) if fw_vals else None,
+            "avg_pm_weight_pct": round((sum(pm_ws) / len(pm_ws)) * 100.0, 1) if pm_ws else 0.0,
+            "by_horizon": by_h_out,
+        }

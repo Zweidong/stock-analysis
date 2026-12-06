@@ -23,6 +23,7 @@ from src.market_context import (
     get_market_phase_context,
     get_market_role,
 )
+from src.price_bounds import format_price_bounds_markdown, predict_price_bounds
 from src.quant_factors import format_quant_factors_summary
 from src.stock_analyzer import (
     StockTrendAnalyzer,
@@ -52,10 +53,11 @@ CORE_TRADING_DISCIPLINE_ZH = """## 核心交易纪律基线（必须严格遵守
    - 盘前/非交易日严禁伪造今日盘中走势，且不支持“立即买入/卖出”等即时盘中动作。
    - 缺失数据（如海外市场无筹码分布、无主力资金流）必须诚实标注不可用，严禁编造。
    - 舆情信息必须附带具体日期（YYYY-MM-DD），忽略过期或无明确日期的消息。
-9. **预测市场（Polymarket）与社交舆情交叉验证**：
+9. **预测市场（Polymarket）与价格上下限预测交叉验证**：
    - 重点关注 Polymarket 赔率百分比（%）及其日/周/月变化幅度（pct），忽略成交金额噪音。
    - 若个股直接相关的风险盘口（高管离任、信用降级、财报暴雷、跌破关键价位等）概率 ≥ 50% 或周涨幅 ≥ +15 pct，必须写入 `risk_alerts` 并在综合置信度/仓位建议中体现。
-   - 若 Polymarket 处于宏观风向标兜底模式（`macro_fallback`，常见于 A 股/港股），须明确标注为宏观环境参考，严禁与个股事件混淆。
+   - 区分三种作用域：`stock`（个股直接盘口）、`supply_chain_proxy`（A股/港股产业链/商品代理盘口，须明确标注 `[产业链代理]` 与传导 β，严禁与个股自身事件混淆）、`macro_fallback`（宏观风向标兜底）。
+   - 作战计划中的 `sniper_points` 与报告中的 `price_bounds`（1日 / 5日 / 20日）应与上下文给出的 RACPE + Polymarket 融合区间保持一致性校验。
 """
 
 
@@ -79,12 +81,13 @@ def _fmt_amount(val: Optional[float], currency: str = "CNY") -> str:
 def build_analysis_context(
     raw_code: str,
     strategy_name: Optional[str] = "auto",
-    days: int = 120,
+    days: int = 300,
     bias_threshold: float = 5.0,
     include_polymarket: bool = True,
     pm_keywords: Optional[List[str]] = None,
     social_sources: Optional[List[str]] = None,
     social_depth: str = "default",
+    enable_proxy_corr: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute the complete quantitative + technical + fundamental + phase + intel data pipeline
@@ -140,9 +143,10 @@ def build_analysis_context(
                 stock_name=stock_name,
                 market=market,
                 extra_keywords=pm_keywords,
+                realtime=bundle["realtime"],
             )
             prev_by_slug = store.get_latest_polymarket_by_slug(code)
-            for m in polymarket_data.get("markets") or []:
+            for m in (polymarket_data.get("markets") or []) + (polymarket_data.get("auxiliary_proxy_markets") or []):
                 prev = prev_by_slug.get(m.get("slug", ""))
                 outcomes = m.get("outcomes") or []
                 if (
@@ -158,8 +162,16 @@ def build_analysis_context(
                         m["since_last_run_pts"] = round(float(cur_p) - float(prev["prob_pct"]), 1)
             if polymarket_data.get("markets"):
                 store.save_polymarket_snapshots(code, polymarket_data)
-                tag = "Polymarket(个股)" if polymarket_data.get("scope") == "stock" else "Polymarket(宏观兜底)"
+                pm_scope = polymarket_data.get("scope")
+                if pm_scope == "stock":
+                    tag = "Polymarket(个股)"
+                elif pm_scope == "supply_chain_proxy":
+                    tag = f"Polymarket(产业链代理:{polymarket_data.get('proxy_theme') or '行业'})"
+                else:
+                    tag = "Polymarket(宏观兜底)"
                 sources_list.append(tag)
+                if polymarket_data.get("auxiliary_proxy_markets"):
+                    sources_list.append(f"Polymarket(关联代理:{polymarket_data.get('proxy_theme') or '资产'})")
             if polymarket_data.get("errors"):
                 errors_list.extend(polymarket_data["errors"])
         except Exception as exc:
@@ -284,6 +296,40 @@ def build_analysis_context(
     except Exception:
         market_benchmark = []
 
+    # Dual-track SQLite evaluation & RACPE + Polymarket price upper/lower bounds (1d / 5d / 20d)
+    track_record: Dict[str, Any] = {"code": code, "total_evaluated": 0, "by_horizon": {}}
+    try:
+        store.evaluate_matured_predictions(code, df)
+        track_record = store.get_price_bound_track_record(code)
+    except Exception as exc:
+        errors_list.append(f"PriceBounds评估: {exc}")
+
+    price_bounds = predict_price_bounds(
+        df=df,
+        code=code,
+        market=market,
+        stock_name=stock_name,
+        trend_dict=trend_dict,
+        quant_dict=trend_dict.get("quant_factors"),
+        routing_dict=routing_dict,
+        realtime=bundle["realtime"],
+        fundamentals=bundle["fundamentals"],
+        chip=bundle["chip"],
+        polymarket=polymarket_data,
+        horizons=(1, 5, 20),
+        enable_proxy_corr=enable_proxy_corr,
+    )
+    if price_bounds.get("sufficient_data"):
+        try:
+            store.save_price_bound_predictions(
+                code,
+                market,
+                price_bounds,
+                regime=str((routing_dict or {}).get("detected_regime") or ""),
+            )
+        except Exception as exc:
+            errors_list.append(f"PriceBounds存储: {exc}")
+
     anomaly_flags: List[str] = []
     try:
         pct_val = latest_bar.get("pct_chg")
@@ -328,6 +374,8 @@ def build_analysis_context(
         "social_intel": social_intel,
         "strategy": strategy_payload,
         "strategy_routing": routing_dict,
+        "price_bounds": price_bounds,
+        "price_bound_track_record": track_record,
         "history": recent_history,
         "sources": sources_list,
         "errors": errors_list,
@@ -401,6 +449,14 @@ def format_context_markdown(ctx: Dict[str, Any]) -> str:
         if qf.get("factor_signals"):
             lines.append("- **触发因子信号**: " + "；".join(qf["factor_signals"]))
 
+    pb = ctx.get("price_bounds")
+    if pb:
+        lines.extend([
+            "",
+            "## 3.5 量化价格上下限预测（1日 / 5日 / 20日 · RACPE + Polymarket 融合）",
+            format_price_bounds_markdown(pb, track_record=ctx.get("price_bound_track_record")),
+        ])
+
     # Fundamentals
     fund = ctx.get("fundamentals") or {}
     fin = fund.get("financial_report") or {}
@@ -434,9 +490,15 @@ def format_context_markdown(ctx: Dict[str, Any]) -> str:
     # Polymarket Prediction Market Signals
     pm = ctx.get("polymarket")
     if pm and pm.get("enabled"):
-        scope_label = "个股直接盘口" if pm.get("scope") == "stock" else "无直接个股盘口，已自动附带宏观风向标参考"
+        pm_scope = pm.get("scope")
+        if pm_scope == "stock":
+            scope_label = "个股直接盘口"
+        elif pm_scope == "supply_chain_proxy":
+            scope_label = f"产业链代理盘口（{pm.get('proxy_theme') or '关联资产'}）· 仅作外部传导参考"
+        else:
+            scope_label = "无直接个股盘口，已自动附带宏观风向标参考"
         lines.extend(["", f"## 6. 预测市场信号（Polymarket 赔率 · {scope_label}）"])
-        pm_markets = pm.get("markets") or []
+        pm_markets = list(pm.get("markets") or []) + list(pm.get("auxiliary_proxy_markets") or [])
         if pm_markets:
             lines.append("| 预测事件 | 核心概率（%） | 近期变动 | 较上次分析 | 截止日 |")
             lines.append("|---------|-------------|---------|-----------|--------|")
@@ -459,13 +521,25 @@ def format_context_markdown(ctx: Dict[str, Any]) -> str:
                     prev_str = f"{m['since_last_run_pts']:+.1f}pct (上次 {m.get('prev_prob_pct')}%)"
                 else:
                     prev_str = "首次记录"
-                prefix = f"[{m['macro_tag']}] " if m.get("macro_tag") else ""
+                p_meta = m.get("proxy_meta") or {}
+                if p_meta:
+                    prefix = f"[代理:{p_meta.get('proxy_name', '')} β={p_meta.get('base_beta', '')}] "
+                elif m.get("macro_tag"):
+                    prefix = f"[{m['macro_tag']}] "
+                else:
+                    prefix = ""
                 lines.append(f"| {prefix}[{m['title']}]({m['url']}) | {odds_str} | {delta_str} | {prev_str} | {m.get('close_date', 'N/A')} |")
             if pm.get("risk_flags"):
                 lines.append("")
                 lines.append("- **🚨 Polymarket 高风险赔率预警**:")
                 for rf in pm["risk_flags"]:
                     lines.append(f"  - {rf['title']}（{rf['outcome']}）：{rf['reason']}")
+            if pm.get("proxy_risk_flags"):
+                lines.append("")
+                lines.append("- **⚠️ 产业链代理高风险提示**:")
+                for prf in pm["proxy_risk_flags"]:
+                    p_tag = f"[{prf['proxy_name']}] " if prf.get("proxy_name") else ""
+                    lines.append(f"  - {p_tag}{prf['title']}（{prf['outcome']}）：{prf['reason']}")
         else:
             lines.append("- 暂未检索到活跃 Polymarket 盘口。")
 
@@ -612,6 +686,90 @@ def _signal_emoji(decision_type: str, score: Any) -> str:
     return "🟡"
 
 
+def _pm_scope_badge_zh(pb: Dict[str, Any]) -> str:
+    scope = str(pb.get("pm_scope") or pb.get("scope") or "none")
+    theme = pb.get("pm_proxy_theme") or pb.get("proxy_theme")
+    if scope == "stock":
+        return "个股盘口"
+    if scope == "supply_chain_proxy":
+        return f"产业链代理({theme})" if theme else "产业链代理"
+    if scope == "macro_fallback":
+        return "宏观兜底"
+    return "纯量化"
+
+
+def _extract_pb_horizon_entry(pb: Dict[str, Any], hk: str) -> Optional[Dict[str, Any]]:
+    horizons = pb.get("horizons") or {}
+    if isinstance(horizons, dict):
+        entry = horizons.get(hk) or horizons.get(int(hk))
+        if isinstance(entry, dict):
+            return entry
+    alt = pb.get(f"d{hk}")
+    return alt if isinstance(alt, dict) else None
+
+
+def _render_price_bounds_dashboard_block(
+    pb: Dict[str, Any],
+    track_record: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    if not isinstance(pb, dict) or not pb:
+        return []
+    if pb.get("sufficient_data") is False:
+        return []
+
+    rows: List[str] = []
+    for hk in ("1", "5", "20"):
+        h = _extract_pb_horizon_entry(pb, hk)
+        if not h:
+            continue
+        fb = h.get("fused_bounds") or h
+        qb = h.get("quant_bounds") or {}
+        l80, u80 = fb.get("lower_80"), fb.get("upper_80")
+        l95, u95 = fb.get("lower_95"), fb.get("upper_95")
+        if l80 is None or u80 is None:
+            continue
+        core_str = f"{l80} – {u80}"
+        ext_str = f"{l95} – {u95}" if (l95 is not None and u95 is not None) else "N/A"
+        q_str = f"{qb.get('lower_80')} – {qb.get('upper_80')}" if (qb.get("lower_80") is not None and qb.get("upper_80") is not None) else "N/A"
+        pm_w = h.get("pm_weight_pct")
+        if pm_w is None:
+            pm_w = pb.get("pm_primary_weight_pct") or pb.get("pm_weight_pct") or 0.0
+        notes = list(h.get("structural_anchors") or [])
+        if h.get("limit_clamped"):
+            notes.append("涨跌停截断")
+        if h.get("note"):
+            notes.append(str(h["note"]))
+        elif h.get("pm_implied_bounds"):
+            notes.append("PM阶梯直接校准")
+        note_txt = "；".join(notes) if notes else str(h.get("pm_tier") or "RACPE校准")
+        rows.append(f"| **{hk}日** | **{core_str}** | {ext_str} | {q_str} | **{pm_w}%** | {note_txt} |")
+
+    if not rows:
+        return []
+
+    scope_zh = _pm_scope_badge_zh(pb)
+    pm_pct = pb.get("pm_primary_weight_pct") if pb.get("pm_primary_weight_pct") is not None else pb.get("pm_weight_pct")
+    hdr_meta = f"Polymarket 口径: `{scope_zh}`" + (f" · 主融合权重 **{pm_pct}%**" if pm_pct is not None else "")
+    out = [
+        "",
+        f"#### 📐 价格上下限预测区间（1日 / 5日 / 20日）",
+        f"*{hdr_meta}*",
+        "",
+        "| 周期 | 核心区间 (80%) | 极端边界 (95%) | 纯量化基准 (80%) | PM权重 | 结构共振 / 说明 |",
+        "|------|----------------|----------------|------------------|--------|-----------------|",
+        *rows,
+    ]
+    for w in pb.get("warnings") or []:
+        out.append(f"- ⚠️ {w}")
+
+    tr = track_record or pb.get("track_record")
+    if isinstance(tr, dict) and tr.get("total_evaluated", 0) > 0:
+        out.append(
+            f"- *📜 历史双轨核验 ({tr['total_evaluated']}笔已到期)*: 纯量化80%命中 **{tr.get('quant_hit_80_pct', 0):.1f}%** (Winkler {tr.get('quant_avg_winkler', 'N/A')}) vs PM融合 **{tr.get('fused_hit_80_pct', 0):.1f}%** (Winkler {tr.get('fused_avg_winkler', 'N/A')})"
+        )
+    return out
+
+
 def render_dashboard_markdown(
     results: List[Dict[str, Any]],
     history_by_code: Optional[Dict[str, List[Dict[str, Any]]]] = None,
@@ -714,7 +872,8 @@ def render_dashboard_markdown(
                     lines.append(f"- {c}")
 
         # 3. Data Perspective
-        if dp:
+        pb_payload = r.get("price_bounds") or dp.get("price_bounds")
+        if dp or pb_payload:
             lines.append("\n### 📊 数据透视")
             tr = dp.get("trend_status") or {}
             if tr:
@@ -734,6 +893,8 @@ def render_dashboard_markdown(
                     f"| 关键支撑位 | {pp.get('support_level', 'N/A')} |",
                     f"| 关键压力位 | {pp.get('resistance_level', 'N/A')} |",
                 ])
+            if pb_payload:
+                lines.extend(_render_price_bounds_dashboard_block(pb_payload, r.get("price_bound_track_record")))
             vol = dp.get("volume_analysis") or {}
             if vol:
                 lines.append(
@@ -979,6 +1140,30 @@ def _distill_mobile_summary(r: Dict[str, Any]) -> Dict[str, Any]:
             levels["take_profit"] = _trim_text(sp["take_profit"], 55)
         out["price_levels"] = levels
 
+    if not out.get("price_bounds_lines"):
+        pb_src = out.get("price_bounds") if isinstance(out.get("price_bounds"), dict) else (r.get("price_bounds") or dp.get("price_bounds"))
+        if isinstance(pb_src, dict) and pb_src and pb_src.get("sufficient_data") is not False:
+            pb_lines_out: List[str] = []
+            pm_pct = pb_src.get("pm_primary_weight_pct") if pb_src.get("pm_primary_weight_pct") is not None else pb_src.get("pm_weight_pct")
+            scope_zh = _pm_scope_badge_zh(pb_src)
+            if not out.get("price_bounds_header"):
+                out["price_bounds_header"] = (
+                    f"PM权重 {pm_pct}% · {scope_zh}" if pm_pct is not None else scope_zh
+                )
+            for hk in ("1", "5", "20"):
+                h = _extract_pb_horizon_entry(pb_src, hk)
+                if not h:
+                    continue
+                fb = h.get("fused_bounds") or h
+                l80, u80 = fb.get("lower_80"), fb.get("upper_80")
+                l95, u95 = fb.get("lower_95"), fb.get("upper_95")
+                if l80 is None or u80 is None:
+                    continue
+                ext = f" (极 {l95}–{u95})" if (l95 is not None and u95 is not None) else ""
+                pb_lines_out.append(f"• {hk}日：**{l80}–{u80}**{ext}")
+            if pb_lines_out:
+                out["price_bounds_lines"] = pb_lines_out
+
     if not out.get("watch_conditions"):
         raw_wc = list(phase.get("watch_conditions") or [])[:2]
         if raw_wc:
@@ -1115,12 +1300,13 @@ def render_mobile_summary_markdown(
         if social:
             lines.append(f"\n💬 **社区情绪**：{social}")
 
-        # 3. 数据透视（显式保留关键压力位）
+        # 3. 数据透视（显式保留关键压力位与价格上下限预测）
         levels = ms.get("price_levels") or {}
         plan = ms.get("action_plan") or {}
         strat_exec = ms.get("strategy_execution") or {}
         snapshot = ms.get("snapshot_line")
-        if snapshot or levels or (plan and not strat_exec):
+        pb_lines = ms.get("price_bounds_lines") or []
+        if snapshot or levels or pb_lines or (plan and not strat_exec):
             lines.append("\n**🎯 数据透视**")
             if snapshot:
                 lines.append(f"- **行情**：{snapshot}")
@@ -1128,6 +1314,11 @@ def render_mobile_summary_markdown(
                 lines.append(f"- **关键支撑位**：{levels['support']}")
             if levels.get("resistance"):
                 lines.append(f"- **关键压力位**：{levels['resistance']}")
+            if pb_lines:
+                pb_hdr = ms.get("price_bounds_header") or "预测区间"
+                lines.append(f"- **预测区间（{pb_hdr}）**：")
+                for pbl in pb_lines[:3]:
+                    lines.append(f"  {pbl}")
             if levels.get("buy") and not strat_exec:
                 lines.append(f"- **理想买点**：{levels['buy']}")
             rc_parts = []

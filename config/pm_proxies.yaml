@@ -1,0 +1,313 @@
+# Supply-Chain & Asset Proxy Mapping for Polymarket Signals
+# Allows CN/HK stocks (without direct Polymarket events) and Crypto/Commodity stocks
+# to incorporate relevant overseas Polymarket price ladders & policy odds with bounded beta.
+
+stock_proxies:
+  # --- AI算力 / 光模块 / 服务器链 ---
+  "300308": # 中际旭创
+    theme: "AI算力/光模块"
+    mode: "fallback"
+    proxies:
+      - name: "NVIDIA"
+        query: "Nvidia"
+        aliases: ["NVIDIA", "NVDA", "Jensen Huang"]
+        yf_ticker: "NVDA"
+        base_beta: 0.45
+        direction: 1
+        prefer_price_ladder: true
+      - name: "对华AI芯片政策"
+        query: "China chip"
+        aliases: ["China", "chip", "NVIDIA", "AI", "tariff"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  "300502": # 新易盛
+    theme: "AI算力/光模块"
+    mode: "fallback"
+    proxies:
+      - name: "NVIDIA"
+        query: "Nvidia"
+        aliases: ["NVIDIA", "NVDA", "Jensen Huang"]
+        yf_ticker: "NVDA"
+        base_beta: 0.45
+        direction: 1
+        prefer_price_ladder: true
+      - name: "对华AI芯片政策"
+        query: "China chip"
+        aliases: ["China", "chip", "NVIDIA", "AI", "tariff"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  "601138": # 工业富联
+    theme: "AI服务器/消费电子代工"
+    mode: "fallback"
+    proxies:
+      - name: "NVIDIA"
+        query: "Nvidia"
+        aliases: ["NVIDIA", "NVDA", "Jensen Huang"]
+        yf_ticker: "NVDA"
+        base_beta: 0.40
+        direction: 1
+        prefer_price_ladder: true
+      - name: "Apple"
+        query: "Apple"
+        aliases: ["Apple", "AAPL", "iPhone", "Tim Cook"]
+        yf_ticker: "AAPL"
+        base_beta: 0.30
+        direction: 1
+        prefer_price_ladder: true
+
+  # --- 半导体 / 晶圆代工链 ---
+  "688981": # 中芯国际 (A股)
+    theme: "半导体国产替代"
+    mode: "fallback"
+    proxies:
+      - name: "TSMC"
+        query: "TSMC"
+        aliases: ["TSMC", "Taiwan Semiconductor", "semiconductor", "chip"]
+        yf_ticker: "TSM"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+      - name: "对华芯片管制/关税"
+        query: "China chip"
+        aliases: ["China", "chip", "tariff", "semiconductor", "export"]
+        base_beta: 0.30
+        direction: 1
+        prefer_price_ladder: false
+
+  "HK00981": # 中芯国际 (港股)
+    theme: "半导体国产替代"
+    mode: "fallback"
+    proxies:
+      - name: "TSMC"
+        query: "TSMC"
+        aliases: ["TSMC", "Taiwan Semiconductor", "semiconductor", "chip"]
+        yf_ticker: "TSM"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+      - name: "对华芯片管制/关税"
+        query: "China chip"
+        aliases: ["China", "chip", "tariff", "semiconductor", "export"]
+        base_beta: 0.30
+        direction: 1
+        prefer_price_ladder: false
+
+  "2330.TW": # 台积电
+    theme: "全球晶圆代工/AI芯片"
+    mode: "fallback"
+    proxies:
+      - name: "NVIDIA"
+        query: "Nvidia"
+        aliases: ["NVIDIA", "NVDA"]
+        yf_ticker: "NVDA"
+        base_beta: 0.45
+        direction: 1
+        prefer_price_ladder: true
+      - name: "TSMC/Taiwan"
+        query: "TSMC"
+        aliases: ["TSMC", "Taiwan Semiconductor", "Taiwan", "chip"]
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: false
+
+  # --- 黄金 / 铜资源 ---
+  "601899": # 紫金矿业
+    theme: "黄金/铜资源"
+    mode: "fallback"
+    proxies:
+      - name: "黄金价格(XAUUSD)"
+        query: "Gold price"
+        aliases: ["Gold", "XAUUSD", "XAU"]
+        yf_ticker: "GC=F"
+        base_beta: 0.55
+        direction: 1
+        prefer_price_ladder: true
+
+  # --- 新能源 / 锂电 / 智驾汽车 ---
+  "300750": # 宁德时代
+    theme: "新能源/动力电池"
+    mode: "fallback"
+    proxies:
+      - name: "Tesla"
+        query: "Tesla"
+        aliases: ["Tesla", "TSLA", "Elon Musk", "EV"]
+        yf_ticker: "TSLA"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+      - name: "中美关税政策"
+        query: "China tariff"
+        aliases: ["China", "tariff", "EV"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  "002594": # 比亚迪 (A股)
+    theme: "新能源整车/智驾"
+    mode: "fallback"
+    proxies:
+      - name: "Tesla"
+        query: "Tesla"
+        aliases: ["Tesla", "TSLA", "EV", "BYD"]
+        yf_ticker: "TSLA"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+      - name: "新能源关税政策"
+        query: "China tariff"
+        aliases: ["China", "tariff", "EV"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  "HK01211": # 比亚迪股份 (港股)
+    theme: "新能源整车/智驾"
+    mode: "fallback"
+    proxies:
+      - name: "Tesla"
+        query: "Tesla"
+        aliases: ["Tesla", "TSLA", "EV", "BYD"]
+        yf_ticker: "TSLA"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+      - name: "新能源关税政策"
+        query: "China tariff"
+        aliases: ["China", "tariff", "EV"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  "HK01810": # 小米集团-W
+    theme: "智能终端/新能源车"
+    mode: "fallback"
+    proxies:
+      - name: "Apple"
+        query: "Apple"
+        aliases: ["Apple", "AAPL", "iPhone"]
+        yf_ticker: "AAPL"
+        base_beta: 0.30
+        direction: 1
+        prefer_price_ladder: true
+      - name: "Tesla"
+        query: "Tesla"
+        aliases: ["Tesla", "TSLA", "EV"]
+        yf_ticker: "TSLA"
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: true
+
+  # --- 油气能源 ---
+  "HK00883": # 中国海洋石油
+    theme: "国际原油/能源"
+    mode: "fallback"
+    proxies:
+      - name: "国际原油(WTI/Brent)"
+        query: "Crude Oil"
+        aliases: ["Oil", "Crude Oil", "WTI", "Brent", "CL"]
+        yf_ticker: "CL=F"
+        base_beta: 0.50
+        direction: 1
+        prefer_price_ladder: true
+
+  # --- 加密概念股 (在个股直查基础上叠加比特币价格阶梯) ---
+  "COIN":
+    theme: "加密资产交易平台"
+    mode: "augment"
+    proxies:
+      - name: "Bitcoin价格阶梯"
+        query: "Bitcoin hit"
+        aliases: ["Bitcoin", "BTC"]
+        yf_ticker: "BTC-USD"
+        base_beta: 0.55
+        direction: 1
+        prefer_price_ladder: true
+
+  "MSTR":
+    theme: "比特币财库代理"
+    mode: "augment"
+    proxies:
+      - name: "Bitcoin价格阶梯"
+        query: "Bitcoin hit"
+        aliases: ["Bitcoin", "BTC"]
+        yf_ticker: "BTC-USD"
+        base_beta: 0.60
+        direction: 1
+        prefer_price_ladder: true
+
+# --- 通用行业关键词兜底规则 (未显式配置代码时自动匹配) ---
+industry_rules:
+  - id: "gold_mining"
+    theme: "黄金/贵金属资源"
+    mode: "fallback"
+    keywords: ["黄金", "金矿", "紫金", "山东黄金", "中金黄金", "赤峰黄金", "招金", "gold", "precious metal"]
+    proxies:
+      - name: "黄金价格(XAUUSD)"
+        query: "Gold price"
+        aliases: ["Gold", "XAUUSD", "XAU"]
+        yf_ticker: "GC=F"
+        base_beta: 0.50
+        direction: 1
+        prefer_price_ladder: true
+
+  - id: "ai_semiconductor"
+    theme: "AI算力/半导体"
+    mode: "fallback"
+    keywords: ["光模块", "算力", "cpo", "服务器", "芯片", "半导体", "semiconductor", "gpu", "ai", "foundry"]
+    proxies:
+      - name: "NVIDIA"
+        query: "Nvidia"
+        aliases: ["NVIDIA", "NVDA", "Jensen Huang"]
+        yf_ticker: "NVDA"
+        base_beta: 0.40
+        direction: 1
+        prefer_price_ladder: true
+      - name: "对华AI芯片政策"
+        query: "China chip"
+        aliases: ["China", "chip", "tariff", "semiconductor"]
+        base_beta: 0.25
+        direction: 1
+        prefer_price_ladder: false
+
+  - id: "oil_energy"
+    theme: "石油/油气资源"
+    mode: "fallback"
+    keywords: ["石油", "油气", "海油", "石化", "煤炭", "oil", "crude", "petroleum", "energy"]
+    proxies:
+      - name: "国际原油(WTI/Brent)"
+        query: "Crude Oil"
+        aliases: ["Oil", "Crude Oil", "WTI", "Brent", "CL"]
+        yf_ticker: "CL=F"
+        base_beta: 0.45
+        direction: 1
+        prefer_price_ladder: true
+
+  - id: "ev_auto"
+    theme: "新能源/智能汽车"
+    mode: "fallback"
+    keywords: ["新能源", "电池", "锂电", "汽车", "智能驾驶", "automotive", "electric vehicle", "battery"]
+    proxies:
+      - name: "Tesla"
+        query: "Tesla"
+        aliases: ["Tesla", "TSLA", "EV"]
+        yf_ticker: "TSLA"
+        base_beta: 0.35
+        direction: 1
+        prefer_price_ladder: true
+
+  - id: "crypto_blockchain"
+    theme: "加密/数字资产"
+    mode: "fallback"
+    keywords: ["bitcoin", "crypto", "blockchain", "加密", "数字货币", "比特币"]
+    proxies:
+      - name: "Bitcoin价格阶梯"
+        query: "Bitcoin hit"
+        aliases: ["Bitcoin", "BTC"]
+        yf_ticker: "BTC-USD"
+        base_beta: 0.60
+        direction: 1
+        prefer_price_ladder: true
