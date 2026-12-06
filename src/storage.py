@@ -23,18 +23,23 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "stock_analy
 
 
 class HistoryStore:
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False):
         if db_path is not None:
             self.db_path = Path(db_path)
         else:
             env_db = os.environ.get("STOCK_ANALYSIS_DB_PATH", "").strip()
             self.db_path = Path(env_db) if env_db else DEFAULT_DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        self.read_only = read_only
+        if not read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = (
+            sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)
+            if self.read_only else sqlite3.connect(self.db_path)
+        )
         conn.row_factory = sqlite3.Row
         try:
             with conn:

@@ -93,6 +93,14 @@ STOCK_LIST=600519,hk00700,NVDA,AAPL
 
 ---
 
+## v1.4 本地网页版
+
+解压 v1.4.0 发行 ZIP 或检出 `v1.4.0` 标签，在项目根目录使用 Python 3.10 或更新版本安装依赖。在已激活的虚拟环境中运行 `python local_web.py`，打开 `http://127.0.0.1:8765/`。
+
+网页支持批量量化分析、桌面与手机布局、按需查询 Polymarket、Reddit、TikTok 与新闻、市场复盘、区间回测和本地 Markdown 报告。可用 `--history-db` 以只读模式访问现有 SQLite 历史库。
+
+可选 AI 研判从服务进程环境读取 `STOCK_WEB_AI_URL`（完整的 OpenAI 兼容 Chat Completions 地址）、`STOCK_WEB_AI_MODEL` 以及供应商要求时的 `STOCK_WEB_AI_API_KEY`。企业微信使用 `WECHAT_WEBHOOK_URL`，在网页确认后发送。安装、数据源和报告命令见[本地网页指南](LOCAL_WEB.md)。
+
 ## v1.3 瘦身版命令行流程
 
 把结构化行情保存到本地，将精简 Markdown 交给 AI 助手，并让它把逐只股票的研判和对应 `code` 写入 `verdict.json`。渲染时从本地上下文补齐缺失的量化字段，并执行决策护栏校验。渲染器可根据仪表盘自动提炼手机摘要。

@@ -90,6 +90,7 @@ def build_analysis_context(
     social_sources: Optional[List[str]] = None,
     social_depth: str = "default",
     enable_proxy_corr: bool = True,
+    persist_history: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute the complete quantitative + technical + fundamental + phase + intel data pipeline
@@ -130,8 +131,8 @@ def build_analysis_context(
                 vol_change_ratio = round(float(row["volume"]) / float(p_row["volume"]), 2)
 
     phase_ctx = get_market_phase_context(market, latest_bar.get("date"))
-    store = HistoryStore()
-    recent_history = store.get_recent(code, limit=5)
+    store = HistoryStore() if persist_history else None
+    recent_history = store.get_recent(code, limit=5) if store is not None else []
 
     sources_list = list(bundle["sources"])
     errors_list = list(bundle["errors"])
@@ -147,7 +148,7 @@ def build_analysis_context(
                 extra_keywords=pm_keywords,
                 realtime=bundle["realtime"],
             )
-            prev_by_slug = store.get_latest_polymarket_by_slug(code)
+            prev_by_slug = store.get_latest_polymarket_by_slug(code) if store is not None else {}
             for m in (polymarket_data.get("markets") or []) + (polymarket_data.get("auxiliary_proxy_markets") or []):
                 prev = prev_by_slug.get(m.get("slug", ""))
                 outcomes = m.get("outcomes") or []
@@ -163,7 +164,8 @@ def build_analysis_context(
                         m["prev_captured_at"] = str(prev.get("captured_at", ""))[:16]
                         m["since_last_run_pts"] = round(float(cur_p) - float(prev["prob_pct"]), 1)
             if polymarket_data.get("markets"):
-                store.save_polymarket_snapshots(code, polymarket_data)
+                if store is not None:
+                    store.save_polymarket_snapshots(code, polymarket_data)
                 pm_scope = polymarket_data.get("scope")
                 if pm_scope == "stock":
                     tag = "Polymarket(个股)"
@@ -300,11 +302,12 @@ def build_analysis_context(
 
     # Dual-track SQLite evaluation & RACPE + Polymarket price upper/lower bounds (1d / 5d / 20d)
     track_record: Dict[str, Any] = {"code": code, "total_evaluated": 0, "by_horizon": {}}
-    try:
-        store.evaluate_matured_predictions(code, df)
-        track_record = store.get_price_bound_track_record(code)
-    except Exception as exc:
-        errors_list.append(f"PriceBounds评估: {exc}")
+    if store is not None:
+        try:
+            store.evaluate_matured_predictions(code, df)
+            track_record = store.get_price_bound_track_record(code)
+        except Exception as exc:
+            errors_list.append(f"PriceBounds评估: {exc}")
 
     price_bounds = predict_price_bounds(
         df=df,
@@ -321,7 +324,7 @@ def build_analysis_context(
         horizons=(1, 5, 20),
         enable_proxy_corr=enable_proxy_corr,
     )
-    if price_bounds.get("sufficient_data"):
+    if store is not None and price_bounds.get("sufficient_data"):
         try:
             store.save_price_bound_predictions(
                 code,
@@ -477,7 +480,7 @@ def _distill_strategy_instructions(st: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def format_context_markdown(ctx: Dict[str, Any], compact: bool = False) -> str:
+def format_context_markdown(ctx: Dict[str, Any], compact: bool = False, *, for_web: bool = False) -> str:
     """Format the structured analysis context into a readable Markdown prompt pack."""
     rt = ctx.get("realtime") or {}
     bar = ctx.get("latest_bar") or {}
@@ -499,7 +502,7 @@ def format_context_markdown(ctx: Dict[str, Any], compact: bool = False) -> str:
         bm_str = " | ".join(f"{b['name']} {b['current']} ({b['change_pct']:+.2f}%)" for b in benchmarks)
         lines.append(f"- **当日大盘基准**: {bm_str}")
     anomalies = ctx.get("anomaly_flags") or []
-    if anomalies:
+    if anomalies and not for_web:
         lines.append(
             f"- 🚨 **显著异动必查提示**: {'、'.join(anomalies)} — 综合报告前必须联网追查【最新交易日大盘/重磅政策催化（如国常会/央行/国家队/监管）+ 个股异动归因 + 板块联动】！"
         )
@@ -545,9 +548,10 @@ def format_context_markdown(ctx: Dict[str, Any], compact: bool = False) -> str:
 
     pb = ctx.get("price_bounds")
     if pb:
+        model_label = "RACPE" if for_web else "RACPE + Polymarket 融合"
         lines.extend([
             "",
-            "## 3.5 量化价格上下限预测（1日 / 5日 / 20日 · RACPE + Polymarket 融合）",
+            f"## 3.5 量化价格上下限预测（1日 / 5日 / 20日 · {model_label}）",
             format_price_bounds_markdown(pb, track_record=ctx.get("price_bound_track_record")),
         ])
 

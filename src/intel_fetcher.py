@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 import yaml
@@ -538,6 +538,7 @@ def _extract_event_card(
             label = str(m.get("groupItemTitle") or m.get("question") or title).strip()
             candidate_outcomes.append({
                 "label": label,
+                "outcome": "Yes",
                 "question": str(m.get("question") or title).strip(),
                 "prob_pct": round(prob * 100.0, 1),
                 "delta_1d_pts": round(d1 * 100.0, 1) if d1 is not None else None,
@@ -560,6 +561,7 @@ def _extract_event_card(
                 continue
             candidate_outcomes.append({
                 "label": str(outcomes[best_i]).strip(),
+                "outcome": str(outcomes[best_i]).strip(),
                 "question": str(m.get("question") or title).strip(),
                 "prob_pct": round(prob * 100.0, 1),
                 "delta_1d_pts": round(d1 * 100.0, 1) if d1 is not None else None,
@@ -710,8 +712,10 @@ def _fetch_proxy_cards(
     proxy_spec: Dict[str, Any],
     seen_slugs: set[str],
     limit_total: int = 4,
+    search: Optional[Callable] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch Polymarket cards for configured supply-chain / commodity / crypto proxies."""
+    search = search or _gamma_public_search
     proxy_cards: List[Dict[str, Any]] = []
     theme = str(proxy_spec.get("theme") or "产业链代理")
     for proxy in proxy_spec.get("proxies") or []:
@@ -721,10 +725,10 @@ def _fetch_proxy_cards(
         aliases = [str(a).strip() for a in (proxy.get("aliases") or [proxy.get("name", "")]) if str(a).strip()]
         prefer_ladder = bool(proxy.get("prefer_price_ladder", True))
 
-        raw_events = _gamma_public_search(query, limit=8)
+        raw_events = search(query, limit=8)
         has_ladder = any(_is_price_ladder_event(str(ev.get("title") or "")) for ev in raw_events)
         if prefer_ladder and not has_ladder and "hit" not in query.lower() and "price" not in query.lower():
-            raw_events = list(raw_events) + list(_gamma_public_search(f"{query} hit", limit=6))
+            raw_events = list(raw_events) + list(search(f"{query} hit", limit=6))
 
         proxy_meta = {
             "proxy_name": str(proxy.get("name") or query),
@@ -780,6 +784,7 @@ def fetch_polymarket_signals(
     max_markets: int = 8,
     allow_macro_fallback: bool = True,
     realtime: Optional[Dict[str, Any]] = None,
+    search: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """
     Layer A: Fetch live Polymarket prediction odds for a stock (0 ScrapeCreators credits).
@@ -788,13 +793,14 @@ def fetch_polymarket_signals(
     - "supply_chain_proxy": CN/HK/global supply-chain or commodity proxy markets + macro backdrop
     - "macro_fallback": Pure macro benchmark markets
     """
+    search = search or _gamma_public_search
     entity = resolve_entity_queries(code, stock_name, market, extra_keywords=extra_keywords)
     match_terms = list(dict.fromkeys(entity["aliases"] + entity["related"]))
     errors: List[str] = []
 
     raw_by_slug: Dict[str, Dict[str, Any]] = {}
     for term in entity["search_terms"]:
-        events = _gamma_public_search(term, limit=15)
+        events = search(term, limit=15)
         for ev in events:
             slug = str(ev.get("slug") or "")
             if slug and slug not in raw_by_slug:
@@ -811,7 +817,7 @@ def fetch_polymarket_signals(
         and entity.get("primary")
         and re.search(r"[A-Za-z]{2,}", str(entity["primary"]))
     ):
-        for ev in _gamma_public_search(f"{entity['primary']} hit", limit=10):
+        for ev in search(f"{entity['primary']} hit", limit=10):
             slug = str(ev.get("slug") or "")
             if slug and slug not in raw_by_slug:
                 raw_by_slug[slug] = ev
@@ -870,19 +876,19 @@ def fetch_polymarket_signals(
     if markets_out:
         if proxy_spec and proxy_spec.get("mode") == "augment":
             seen = {c["slug"] for c in markets_out}
-            auxiliary_proxy_markets = _fetch_proxy_cards(proxy_spec, seen_slugs=seen, limit_total=3)
+            auxiliary_proxy_markets = _fetch_proxy_cards(proxy_spec, seen_slugs=seen, limit_total=3, search=search)
             proxy_theme = proxy_spec.get("theme")
     elif allow_macro_fallback:
         seen_slugs: set[str] = set()
         proxy_cards: List[Dict[str, Any]] = []
         if proxy_spec:
-            proxy_cards = _fetch_proxy_cards(proxy_spec, seen_slugs=seen_slugs, limit_total=4)
+            proxy_cards = _fetch_proxy_cards(proxy_spec, seen_slugs=seen_slugs, limit_total=4, search=search)
 
         macro_queries = MACRO_FALLBACK_QUERIES.get(market, MACRO_FALLBACK_QUERIES["default"])
         macro_cards: List[Dict[str, Any]] = []
         macro_limit = 2 if proxy_cards else len(macro_queries)
         for q, tag in macro_queries[:macro_limit]:
-            evs = _gamma_public_search(q, limit=5)
+            evs = search(q, limit=5)
             ranked: List[Dict[str, Any]] = []
             for ev in evs:
                 slug = str(ev.get("slug") or "")
@@ -923,13 +929,14 @@ def fetch_polymarket_signals(
     }
 
 
-def fetch_macro_polymarket_signals(region: str = "cn") -> Dict[str, Any]:
+def fetch_macro_polymarket_signals(region: str = "cn", search: Optional[Callable] = None) -> Dict[str, Any]:
     """Fetch macro Polymarket benchmarks for `market-review` (cn / hk / us)."""
+    search = search or _gamma_public_search
     macro_queries = MACRO_FALLBACK_QUERIES.get(region, MACRO_FALLBACK_QUERIES["default"])
     cards: List[Dict[str, Any]] = []
     seen = set()
     for q, tag in macro_queries:
-        evs = _gamma_public_search(q, limit=5)
+        evs = search(q, limit=5)
         ranked: List[Dict[str, Any]] = []
         for ev in evs:
             slug = str(ev.get("slug") or "")

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>股票量化分析</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+  <script src="/tasks.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <span class="brand-mark" aria-hidden="true">▥</span>
+      <span class="brand">Daily Stock Analysis</span>
+      <span class="local"><span aria-hidden="true"></span> 本地服务</span>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro" aria-labelledby="title">
+      <div>
+        <h1 id="title">股票量化分析</h1>
+        <p>批量查看最新行情、技术趋势评分和未来价格区间。</p>
+      </div>
+      <div class="layout-switch" role="group" aria-label="页面布局">
+        <button type="button" data-mode="mobile" aria-pressed="false">手机版</button>
+        <button type="button" data-mode="web" aria-pressed="false">网页版</button>
+      </div>
+    </section>
+    <form id="analysis-form" autocomplete="off">
+      <h2>个股分析</h2>
+      <label for="codes">股票代码</label>
+      <textarea id="codes" name="codes" rows="3" maxlength="1000" aria-describedby="input-help"
+        placeholder="600519，00700.HK&#10;AAPL  2330.TW" spellcheck="false" required></textarea>
+      <fieldset class="controls sources-controls">
+        <legend>数据来源</legend>
+        <div class="switches">
+          <label class="toggle"><input type="checkbox" role="switch" data-source="polymarket" checked> Polymarket</label>
+          <label class="toggle"><input type="checkbox" role="switch" data-source="reddit"> Reddit</label>
+          <label class="toggle"><input type="checkbox" role="switch" data-source="tiktok"> TikTok</label>
+          <label class="toggle"><input type="checkbox" role="switch" data-source="news"> 新闻与催化</label>
+        </div>
+      </fieldset>
+      <fieldset class="controls">
+        <legend>模型与设置</legend>
+        <div class="switches">
+          <label class="toggle"><input type="checkbox" role="switch" data-panel="ai"> AI 综合研判</label>
+          <label class="toggle"><input type="checkbox" role="switch" data-panel="settings"> 高级参数</label>
+        </div>
+        <div class="task-fields settings-fields" id="panel-settings" hidden>
+          <label>策略配置<select id="strategy"><option value="auto">自动匹配</option><option value="off">关闭策略</option></select></label>
+          <label>K 线长度<input id="days" type="number" min="60" max="1200" value="300" required></label>
+          <label>MA5 乖离阈值（%）<input id="bias" type="number" min="0.1" max="50" step="0.1" value="5" required></label>
+          <label>Polymarket 关键词<input id="pm-terms" type="text" maxlength="180" placeholder="用逗号分隔"></label>
+          <label>社媒检索深度<select id="social-depth"><option value="default">标准</option><option value="quick">快速</option></select></label>
+          <p id="settings-status" class="secondary" role="status" hidden></p>
+        </div>
+      </fieldset>
+      <div class="form-footer">
+        <p id="input-help">用逗号、空格或换行分隔，每批最多 12 个代码。</p>
+        <button type="submit" id="run">运行分析 <span aria-hidden="true">→</span></button>
+      </div>
+    </form>
+    <section class="workspace" aria-labelledby="tools-title">
+      <div class="workspace-heading"><h2 id="tools-title">市场任务与归档</h2></div>
+      <div class="workspace-options">
+        <fieldset class="controls">
+          <legend>市场任务</legend>
+          <div class="switches">
+            <label class="toggle"><input type="checkbox" role="switch" data-panel="market"> 大盘复盘</label>
+            <label class="toggle"><input type="checkbox" role="switch" data-panel="backtest"> 区间回测</label>
+          </div>
+        </fieldset>
+        <fieldset class="controls">
+          <legend>结果与归档</legend>
+          <div class="switches">
+            <label class="toggle"><input type="checkbox" role="switch" data-panel="history"> 历史与对比</label>
+            <label class="toggle"><input type="checkbox" role="switch" data-panel="report"> 报告预览与导出</label>
+            <label class="toggle"><input type="checkbox" role="switch" data-panel="notify"> 企业微信</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="tasks">
+        <section class="task-panel" id="panel-market" hidden>
+          <h3>大盘复盘</h3>
+          <div class="task-fields">
+            <label>复盘市场<select id="region"><option value="cn">A 股</option><option value="hk">港股</option><option value="us">美股</option></select></label>
+            <button type="button" data-task="market">获取市场数据</button>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+        <section class="task-panel" id="panel-backtest" hidden>
+          <h3>区间回测</h3>
+          <div class="task-fields">
+            <label>股票代码<input id="backtest-code" placeholder="NVDA"></label>
+            <label>K 线长度<input id="backtest-days" type="number" min="120" max="1200" value="400"></label>
+            <label>周期（交易日）<input id="backtest-horizons" value="1,5,20"></label>
+            <button type="button" data-task="backtest">运行回测</button>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+        <section class="task-panel" id="panel-history" hidden>
+          <h3>历史记录与上次对比</h3>
+          <div class="task-fields">
+            <label>股票代码<input id="history-code" placeholder="NVDA"></label>
+            <button type="button" data-task="history">查询记录</button>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+        <section class="task-panel" id="panel-report" hidden>
+          <h3>本地报告</h3>
+          <div class="task-fields">
+            <label>分析结果<select data-record aria-label="报告分析结果"></select></label>
+            <label>报告版式<select id="report-variant"><option value="full">完整版</option><option value="mobile">手机版</option></select></label>
+            <div class="task-actions">
+              <button type="button" data-task="preview" data-needs-record>预览</button>
+              <button type="button" data-task="download" data-needs-record>下载 Markdown</button>
+              <button type="button" data-task="archive" data-needs-record>归档两版</button>
+            </div>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+        <section class="task-panel" id="panel-ai" hidden>
+          <h3>AI 综合研判</h3>
+          <div class="task-fields">
+            <label>分析结果<select data-record aria-label="AI 分析结果"></select></label>
+            <button type="button" data-task="ai" data-needs-record>生成研判</button>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+        <section class="task-panel" id="panel-notify" hidden>
+          <h3>企业微信</h3>
+          <div class="task-fields">
+            <label>分析结果<select data-record aria-label="企业微信分析结果"></select></label>
+            <label class="toggle"><input id="notify-confirm" type="checkbox"> 确认向配置的群发送手机版报告</label>
+            <button type="button" data-task="notify" data-needs-record>发送报告</button>
+          </div>
+          <div class="task-output" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
+    <section class="results" aria-labelledby="results-title">
+      <header class="results-header">
+        <h2 id="results-title">分析结果</h2>
+        <p id="progress" role="status">等待输入股票代码</p>
+      </header>
+      <p id="request-error" role="alert" hidden></p>
+      <div id="cards"></div>
+    </section>
+    <footer class="notes">
+      <p>价格区间为 RACPE 模型估计。实时报价可能延迟，日线日期以行情源为准。</p>
+    </footer>
+  </main>
+</body>
+</html>

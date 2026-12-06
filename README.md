@@ -93,6 +93,14 @@ STOCK_LIST=600519,hk00700,NVDA,AAPL
 
 ---
 
+## v1.4 local web app
+
+Extract the v1.4.0 release ZIP or check out the `v1.4.0` tag, then install the dependencies from the project root using Python 3.10 or newer. Run `python local_web.py` in the activated environment and open `http://127.0.0.1:8765/`.
+
+The app runs batch stock analysis with desktop and mobile layouts, optional Polymarket, Reddit, TikTok, and news results, market review and backtesting, and local Markdown reports. `--history-db` attaches an existing SQLite history database for read-only access.
+
+Optional AI analysis reads `STOCK_WEB_AI_URL` (the full OpenAI-compatible Chat Completions endpoint), `STOCK_WEB_AI_MODEL`, and, if required, `STOCK_WEB_AI_API_KEY` from the server process environment. WeCom uses `WECHAT_WEBHOOK_URL` and sends only after you confirm in the app. See [the local web guide](LOCAL_WEB.md) for setup, data sources, and report commands.
+
 ## v1.3 compact CLI workflow
 
 Save structured market data locally and send the compact Markdown to your AI assistant. Ask it to write a `verdict.json` with one decision per ticker and the corresponding `code`. The renderer fills missing quantitative fields from the saved context and applies its decision guardrails. The mobile summary can be distilled automatically from the resulting dashboard.

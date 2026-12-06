@@ -39,6 +39,7 @@ from src.intel_fetcher import fetch_macro_polymarket_signals
 from src.market_context import normalize_stock_code
 from src.notifier import save_wechat_webhook, send_wechat_markdown
 from src.price_bounds import backtest_price_bounds
+from src.quant_detail import quant_prompt, render_quant_markdown, validate_quant_payload
 from src.storage import HistoryStore
 from src.strategy_loader import load_all_strategies
 
@@ -82,39 +83,46 @@ def cmd_context(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_render(args: argparse.Namespace) -> int:
-    raw_text = Path(args.json_file).read_text(encoding="utf-8")
-    data = json.loads(raw_text)
-    items = data if isinstance(data, list) else [data]
+def cmd_quant_prompt(_: argparse.Namespace) -> int:
+    print(quant_prompt())
+    return 0
 
-    ctx_by_code: dict[str, dict] = {}
-    if getattr(args, "merge_context", None):
-        ctx_raw = json.loads(Path(args.merge_context).read_text(encoding="utf-8"))
-        ctx_list = ctx_raw if isinstance(ctx_raw, list) else [ctx_raw]
-        for c in ctx_list:
-            if not isinstance(c, dict):
-                continue
-            for raw_k in (c.get("code"), c.get("raw_code")):
-                if raw_k:
-                    k_str = str(raw_k).strip()
-                    ctx_by_code[k_str.upper()] = c
-                    norm_k, _ = normalize_stock_code(k_str)
-                    ctx_by_code[norm_k.upper()] = c
+
+def cmd_render(args: argparse.Namespace) -> int:
+    quant_template = getattr(args, "quant_template", False)
+    context_path = getattr(args, "merge_context", None)
+    try:
+        data = json.loads(Path(args.json_file).read_text(encoding="utf-8"))
+        items = data if isinstance(data, list) else [data]
+        ctx_by_code = load_render_contexts(context_path)
+        if quant_template:
+            if not context_path or args.save:
+                raise ValueError("--quant-template requires --merge-context and cannot be used with --save")
+            reports = []
+            if not items:
+                raise ValueError("expected at least one stock")
+            for index, item in enumerate(items, 1):
+                code, commentary = validate_quant_payload(item, f"item {index}")
+                context = find_render_context(ctx_by_code, code)
+                if context is None or not context.get("code"):
+                    raise ValueError(f"item {index}.code: no saved context for {code}")
+                reports.append((context, commentary))
+            return output_reports(args, render_quant_markdown(reports), render_quant_markdown(reports, compact=True))
+        for index, item in enumerate(items, 1):
+            validate_dashboard_shape(item, f"item {index}")
+    except (OSError, ValueError) as exc:
+        print(f"Render error: {exc}", file=sys.stderr)
+        return 2
 
     store = HistoryStore()
     history_by_code = {}
     processed = []
     for item in items:
         phase_ctx = None
-        if ctx_by_code:
-            raw_item_code = str(item.get("code") or "").strip()
-            matched_ctx = ctx_by_code.get(raw_item_code.upper())
-            if matched_ctx is None and raw_item_code:
-                norm_item_code, _ = normalize_stock_code(raw_item_code)
-                matched_ctx = ctx_by_code.get(norm_item_code.upper())
-            if matched_ctx is not None:
-                item = merge_context_into_result(item, matched_ctx)
-                phase_ctx = matched_ctx.get("market_phase_context")
+        matched_ctx = find_render_context(ctx_by_code, str(item.get("code") or ""))
+        if matched_ctx is not None:
+            item = merge_context_into_result(item, matched_ctx)
+            phase_ctx = matched_ctx.get("market_phase_context")
         item, adjustments = apply_decision_guardrails(item, phase_context=phase_ctx)
         if adjustments:
             item.setdefault("_guardrail_adjustments", adjustments)
@@ -143,7 +151,60 @@ def cmd_render(args: argparse.Namespace) -> int:
 
     full_md = render_dashboard_markdown(processed, history_by_code=history_by_code)
     mobile_md = render_mobile_summary_markdown(processed, history_by_code=history_by_code)
+    return output_reports(args, full_md, mobile_md)
 
+
+def load_render_contexts(path):
+    contexts = {}
+    if path:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        for context in raw if isinstance(raw, list) else [raw]:
+            if not isinstance(context, dict):
+                continue
+            for code in (context.get("code"), context.get("raw_code")):
+                if code:
+                    key = str(code).strip()
+                    contexts[key.upper()] = context
+                    contexts[normalize_stock_code(key)[0].upper()] = context
+    return contexts
+
+
+def find_render_context(contexts, code):
+    code = code.strip()
+    if contexts and code:
+        return contexts.get(code.upper()) or contexts.get(normalize_stock_code(code)[0].upper())
+    return None
+
+
+def validate_dashboard_shape(item, path):
+    if not isinstance(item, dict):
+        raise ValueError(f"{path}: expected an object")
+    dashboard = item.get("dashboard", {})
+    if not isinstance(dashboard, dict):
+        raise ValueError(f"{path}.dashboard: expected an object")
+    objects = (
+        "core_conclusion", "intelligence", "data_perspective", "phase_decision",
+        "battle_plan", "signal_attribution",
+    )
+    for key in objects:
+        if key in dashboard and dashboard[key] is None:
+            dashboard[key] = {}
+        if key in dashboard and not isinstance(dashboard[key], dict):
+            raise ValueError(f"{path}.dashboard.{key}: expected an object")
+    for section, keys in (
+        ("data_perspective", ("price_position", "trend_status", "volume_analysis", "valuation", "chip_structure")),
+        ("battle_plan", ("sniper_points", "position_strategy")),
+        ("core_conclusion", ("position_advice",)),
+    ):
+        for key in keys:
+            fields = dashboard.get(section, {})
+            if key in fields and fields[key] is None:
+                fields[key] = {}
+            if key in fields and not isinstance(fields[key], dict):
+                raise ValueError(f"{path}.dashboard.{section}.{key}: expected an object")
+
+
+def output_reports(args, full_md, mobile_md):
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(mobile_md if args.mode == "mobile" else full_md, encoding="utf-8")
@@ -423,6 +484,9 @@ def main() -> int:
     p_ctx.add_argument("--save-context", default=None, help="Save full structured contexts list as UTF-8 JSON to path (auto-creates parent dirs)")
     p_ctx.set_defaults(func=cmd_context)
 
+    p_prompt = sub.add_parser("quant-prompt", help="Print the AI prompt for the fixed quantitative report")
+    p_prompt.set_defaults(func=cmd_quant_prompt)
+
     p_ren = sub.add_parser("render", help="Validate guardrails & render Decision Dashboard Markdown")
     p_ren.add_argument("json_file", help="Path to Decision Dashboard JSON")
     p_ren.add_argument("--save", action="store_true", help="Persist result to SQLite history")
@@ -431,6 +495,7 @@ def main() -> int:
     p_ren.add_argument("--mobile-out", "-m", default=None, help="Optional output path for Layer-2 AI mobile summary Markdown (e.g. reports/NVDA_YYYY-MM-DD_mobile.md)")
     p_ren.add_argument("--mode", default="full", choices=["full", "mobile", "both"], help="Render mode: 'full' (default archive style), 'mobile' (AI mobile summary), or 'both'")
     p_ren.add_argument("--merge-context", default=None, help="Path to saved context JSON (from 'context --save-context') to non-destructively merge into results")
+    p_ren.add_argument("--quant-template", action="store_true", help="Use the fixed quantitative report and its qualitative-only AI contract")
     p_ren.add_argument("--print-mobile", action="store_true", help="Also print Layer-2 mobile summary to stdout when saving with --out / --mobile-out")
     p_ren.set_defaults(func=cmd_render)
 

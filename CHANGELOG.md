@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-06
+
+- Added a loopback-only web app for batch quantitative analysis with desktop and mobile layouts and optional Polymarket, social, and news sources.
+- Added on-demand market review, backtesting, read-only history, AI interpretation, Markdown preview/download and archive, and confirmed WeCom delivery.
+- Shared the quantitative details contract across the web app and CLI reports through `quant-prompt` and `render --quant-template`.
+
 ## [1.3.0] - 2026-12-06
 
 - Added compact context Markdown and optional structured context export with `context --compact --save-context`.
