@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
 """Deterministic unit tests for RSI, StockTrendAnalyzer, QuantFactors, MarketContext, and Guardrails."""
 
+import io
+import json
+import os
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from src.decision_engine import (
+    _distill_mobile_summary,
+    _distill_strategy_instructions,
     apply_decision_guardrails,
     format_context_markdown,
+    merge_context_into_result,
     render_dashboard_markdown,
     render_mobile_summary_markdown,
 )
@@ -832,6 +840,487 @@ def test_dual_track_storage_and_rendering():
         assert len(chunks) == 1
 
 
+def _build_synthetic_rich_context(code: str = "300308", market: str = "cn", name: str = "中际旭创") -> dict:
+    df = _make_bull_df(120)
+    t_res = StockTrendAnalyzer().analyze(df, code).to_dict()
+    qf = t_res.get("quant_factors") or {}
+    pm_payload = {
+        "enabled": True,
+        "scope": "supply_chain_proxy" if market == "cn" else "stock",
+        "proxy_theme": "AI算力与光模块供应链" if market == "cn" else None,
+        "markets": [
+            {
+                "slug": "nvidia-largest-company-end-of-2026",
+                "title": "NVIDIA largest company by market cap end of 2026?",
+                "url": "https://polymarket.com/event/nvidia-largest-company-end-of-2026?utm=very_long_tracking_param",
+                "close_date": "2026-12-31",
+                "scope": "supply_chain_proxy" if market == "cn" else "stock",
+                "proxy_meta": (
+                    {"proxy_name": "NVDA/AI算力", "base_beta": 0.75}
+                    if market == "cn"
+                    else None
+                ),
+                "outcomes": [
+                    {
+                        "label": "Yes",
+                        "prob_pct": 64.5,
+                        "delta_1d_pts": 3.2,
+                        "delta_1w_pts": 16.0,
+                        "delta_1m_pts": 22.5,
+                    },
+                    {"label": "No", "prob_pct": 35.5},
+                ],
+            },
+            {
+                "slug": "fed-rate-cut-dec-2026",
+                "title": "Fed cuts rates in December 2026?",
+                "url": "https://polymarket.com/event/fed-rate-cut-dec-2026",
+                "close_date": "2026-12-20",
+                "scope": "macro_fallback",
+                "macro_tag": "美联储利率",
+                "outcomes": [
+                    {
+                        "label": "Yes",
+                        "prob_pct": 52.0,
+                        "delta_1d_pts": -1.5,
+                        "delta_1w_pts": 4.0,
+                        "delta_1m_pts": -3.0,
+                    },
+                    {"label": "No", "prob_pct": 48.0},
+                ],
+            },
+        ],
+        "auxiliary_proxy_markets": [],
+        "risk_flags": [{"title": "高风险事件", "outcome": "Yes", "reason": "周涨幅 >= +15 pct"}],
+        "proxy_risk_flags": [],
+    }
+    pb = predict_price_bounds(
+        df=df,
+        code=code,
+        market=market,
+        stock_name=name,
+        trend_dict=t_res,
+        quant_dict=qf,
+        polymarket=pm_payload,
+        horizons=(1, 5, 20),
+        enable_proxy_corr=False,
+    )
+    specs = load_all_strategies()
+    strat = specs["bollinger_squeeze"]
+    last = df.iloc[-1]
+    return {
+        "code": code,
+        "raw_code": f"sz{code}" if market == "cn" else code,
+        "stock_name": name,
+        "market": market,
+        "market_role": "A 股" if market == "cn" else "美股",
+        "analysis_date": "2026-12-06",
+        "market_phase_context": {
+            "phase": "non_trading",
+            "market": market,
+            "market_local_time": "2026-12-06 14:30:00 CST",
+            "suggested_action_window": "非交易日观察",
+            "suggested_next_check": "下一交易日 09:25 集合竞价",
+            "warnings": ["当前为周末休市时段，不支持即时盘中买卖。"],
+        },
+        "market_benchmark": [{"name": "创业板指", "current": 2510.25, "change_pct": 2.45}],
+        "anomaly_flags": ["个股单日异动(+4.60%)", "创业板指大幅异动(+2.45%)"],
+        "latest_bar": {
+            "date": str(last["date"]),
+            "open": float(last["open"]),
+            "high": float(last["high"]),
+            "low": float(last["low"]),
+            "close": float(last["close"]),
+            "volume": float(last["volume"]),
+            "amount": float(last["amount"]),
+            "pct_chg": 4.6,
+        },
+        "volume_change_ratio": 1.92,
+        "realtime": {
+            "currency": "CNY" if market == "cn" else "USD",
+            "change_60d": 18.4,
+            "pe_ratio": 34.5,
+            "pb_ratio": 6.2,
+            "turnover_rate": 3.8,
+            "volume_ratio": 1.65,
+            "total_mv": 152_000_000_000.0,
+            "industry": "光通信",
+        },
+        "fundamentals": {
+            "financial_report": {"revenue": 2.1e10, "revenue_growth_pct": 85.0, "net_profit_parent": 4.2e9, "earnings_growth_pct": 110.0, "gross_margin_pct": 33.2, "roe_pct": 26.4},
+            "dividend": {"ttm_cash_dividend_per_share": 0.45, "ttm_dividend_yield_pct": 0.8},
+        },
+        "chip": {"date": str(last["date"]), "profit_ratio": 0.78, "avg_cost": 131.5, "concentration_90": 0.11, "concentration_70": 0.07, "chip_status": "高度集中"} if market == "cn" else None,
+        "capital_flow": {"date": str(last["date"]), "main_net_inflow": 3.5e8, "inflow_5d": 8.2e8, "inflow_10d": 1.1e9} if market == "cn" else None,
+        "trend_analysis": t_res,
+        "polymarket": pm_payload,
+        "strategy": {
+            "name": strat.name,
+            "display_name": strat.display_name,
+            "category": strat.category,
+            "description": strat.description,
+            "instructions": strat.instructions,
+            "selection_mode": "auto",
+            "fit_score": 84.5,
+            "confidence": "高",
+            "matched_reasons": ["多头排列", "布林收口蓄势"],
+            "detected_regime": "trending_up",
+            "detected_regime_zh": "多头趋势",
+            "secondary_strategy": {"name": "bull_trend", "display_name": "默认多头趋势", "category": "trend", "fit_score": 78.0},
+        },
+        "strategy_routing": {
+            "top_candidates": [
+                {"name": strat.name, "display_name": strat.display_name, "category_zh": "量化因子", "fit_score": 84.5, "reasons": ["多头排列", "收口"]},
+                {"name": "bull_trend", "display_name": "默认多头趋势", "category_zh": "趋势", "fit_score": 78.0, "reasons": ["均线向上"]},
+            ]
+        },
+        "price_bounds": pb,
+        "price_bound_track_record": {
+            "code": code,
+            "total_evaluated": 6,
+            "quant_hit_80_pct": 83.3,
+            "fused_hit_80_pct": 83.3,
+            "quant_avg_winkler": 12.4,
+            "fused_avg_winkler": 11.8,
+        },
+        "history": [],
+        "sources": ["Tencent", "Polymarket(产业链代理:AI算力)"],
+    }
+
+
+def test_context_compact_and_save_context():
+    import main as cli_main
+
+    ctx = _build_synthetic_rich_context("300308", "cn", "中际旭创")
+    full_md = format_context_markdown(ctx, compact=False)
+    compact_md = format_context_markdown(ctx, compact=True)
+
+    # Full mode preserves PM URLs & raw strategy instructions; compact mode strips URLs & condenses instructions
+    assert "https://polymarket.com/event/nvidia-largest-company-end-of-2026" in full_md
+    assert "https://polymarket.com/" not in compact_md
+    assert len(compact_md.encode("utf-8")) < len(full_md.encode("utf-8"))
+
+    # All core numbers, 100-pt score, 14 factors, RACPE table, PM odds/alerts, anomaly flags, Top-3 table retained
+    for marker in (
+        "100分技术评分体系",
+        "系统量化评分",
+        "14组机构因子",
+        "价格上下限预测",
+        "核心预测区间 (80%)",
+        "极端风控边界 (95%)",
+        "64.5%",
+        "1周 +16.0pct",
+        "Polymarket 高风险赔率预警",
+        "显著异动必查提示",
+        "策略适配度 Top 候选对比",
+        "核心逻辑",
+        "评分微调",
+    ):
+        assert marker in compact_md, f"Compact context missing marker: {marker}"
+
+    # Verify all 20 built-in YAML strategies condense cleanly
+    all_specs = load_all_strategies()
+    assert len(all_specs) == 20
+    for s_name, spec in all_specs.items():
+        dist_lines = _distill_strategy_instructions(
+            {"name": spec.name, "display_name": spec.display_name, "description": spec.description, "instructions": spec.instructions}
+        )
+        dist_txt = "\n".join(dist_lines)
+        assert dist_txt.strip(), f"Empty distilled output for {s_name}"
+        assert len(dist_txt.encode("utf-8")) < len(spec.instructions.encode("utf-8")), f"Not condensed for {s_name}"
+
+    # Verify CLI context --compact --save-context creates parent dirs & writes full JSON while printing compact MD
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx_path = Path(tmp) / "nested" / "cache" / "ctx.json"
+        buf = io.StringIO()
+        ns = type("Args", (), {
+            "codes": ["300308"],
+            "strategy": "auto",
+            "days": 300,
+            "bias_threshold": 5.0,
+            "no_polymarket": False,
+            "pm_keywords": None,
+            "social": None,
+            "social_depth": "default",
+            "json": False,
+            "compact": True,
+            "save_context": str(ctx_path),
+        })()
+        with patch.object(cli_main, "build_analysis_context", return_value=ctx), redirect_stdout(buf):
+            rc = cli_main.cmd_context(ns)
+        assert rc == 0
+        assert ctx_path.exists()
+        saved = json.loads(ctx_path.read_text(encoding="utf-8"))
+        assert isinstance(saved, list) and len(saved) == 1
+        assert saved[0]["price_bounds"]["sufficient_data"] is True
+        assert "https://polymarket.com/" in saved[0]["polymarket"]["markets"][0]["url"]
+        stdout_txt = buf.getvalue()
+        assert "https://polymarket.com/" not in stdout_txt
+        assert "显著异动必查提示" in stdout_txt
+
+
+def test_merge_context_and_render_cli():
+    import main as cli_main
+
+    ctx_cn = _build_synthetic_rich_context("300308", "cn", "中际旭创")
+    ctx_us = _build_synthetic_rich_context("NVDA", "us", "NVIDIA Corporation")
+
+    # 1. Non-destructive merge backfills missing fields & respects explicit AI overrides (including 0.0 / False)
+    minimal = {
+        "code": "sz300308",
+        "sentiment_score": 68,
+        "operation_advice": "买入",
+        "action": "buy",
+        "decision_type": "buy",
+        "trend_prediction": "震荡上行",
+        "confidence_level": "中",
+        "analysis_summary": "趋势与算力景气共振。",
+        "dashboard": {
+            "core_conclusion": {
+                "one_sentence": "趋势偏强，回踩均线分批布局。",
+                "time_sensitivity": "本周内",
+                "position_advice": {"no_position": "回踩MA5分批介入", "has_position": "沿MA10持有"},
+            },
+            "intelligence": {
+                "sentiment_summary": "2026-12-06 市场交投活跃",
+                "earnings_outlook": "高速光模块出货高增",
+                "latest_news": "2026-12-06 创业板指放量上行，算力链领涨。",
+                "positive_catalysts": ["800G/1.6T需求旺盛", "资金净流入"],
+                "risk_alerts": ["短线乖离偏高注意节奏"],
+            },
+            "data_perspective": {
+                "price_position": {"bias_ma5": 0.0},
+                "trend_status": {"is_bullish": False},
+            },
+            "phase_decision": {
+                "watch_conditions": ["看多触发：放量站稳前高", "风控触发：跌破MA20减仓"],
+                "confidence_reason": "量价与景气度匹配",
+            },
+            "battle_plan": {
+                "sniper_points": {"ideal_buy": "135.0–137.0", "secondary_buy": "131.5", "stop_loss": "127.0", "take_profit": "152.0"},
+                "position_strategy": {"suggested_position": "30%", "entry_plan": "135附近分2批建仓", "risk_control": "跌破127严格止损"},
+                "strategy_execution": {
+                    "logic": "布林收口后沿趋势上沿运行",
+                    "scenario_strong": "高开超3%不追，持仓高抛1/3",
+                    "scenario_trigger": "回踩135.5缩量企稳分批买",
+                    "invalidation": "放量跌破127.0止损离场",
+                },
+            },
+        },
+    }
+    merged = merge_context_into_result(minimal, ctx_cn)
+    assert merged["code"] == "300308"
+    assert merged["stock_name"] == "中际旭创"
+    assert merged["market"] == "cn"
+    assert merged["price_bounds"] == ctx_cn["price_bounds"]
+    assert merged["strategy_name"] == "bollinger_squeeze"
+    assert merged["strategy_display_name"] == "布林带收口突破"
+    assert merged["strategy_fit_score"] == 84.5
+    assert merged["price_bound_track_record"]["total_evaluated"] == 6
+
+    dp = merged["dashboard"]["data_perspective"]
+    pp = dp["price_position"]
+    assert pp["current_price"] is not None and pp["ma5"] is not None and pp["ma10"] is not None and pp["ma20"] is not None
+    assert pp["bias_ma5"] == 0.0  # explicit falsy 0.0 preserved
+    assert pp["support_level"] and pp["resistance_level"]
+    assert dp["trend_status"]["is_bullish"] is False  # explicit False preserved
+    assert dp["trend_status"]["ma_alignment"] and dp["trend_status"]["trend_score"] is not None
+    assert dp["volume_analysis"]["volume_ratio"] is not None and dp["volume_analysis"]["volume_status"]
+    assert dp["valuation"]["pe_ratio"] == 34.5 and dp["valuation"]["pb_ratio"] == 6.2 and dp["valuation"]["total_mv"]
+    assert dp["price_bounds"] == ctx_cn["price_bounds"]
+
+    pm_sigs = merged["dashboard"]["intelligence"]["polymarket_signals"]
+    assert len(pm_sigs) == 2
+    assert "[产业链代理:" in pm_sigs[0]["market"]
+    assert pm_sigs[0]["url"].startswith("https://polymarket.com/")
+    assert "1日+3.2pct" in pm_sigs[0]["change"] and "1周+16.0pct" in pm_sigs[0]["change"] and "1月+22.5pct" in pm_sigs[0]["change"]
+    assert "[宏观兜底:美联储利率]" in pm_sigs[1]["market"]
+
+    pd_sec = merged["dashboard"]["phase_decision"]
+    assert pd_sec["phase"] == "non_trading"
+    assert pd_sec["action_window"] == "非交易日观察"
+    assert pd_sec["next_check_time"] == "下一交易日 09:25 集合竞价"
+    assert pd_sec["watch_conditions"] == ["看多触发：放量站稳前高", "风控触发：跌破MA20减仓"]
+
+    # 2. End-to-end CLI render --merge-context + --save + --print-mobile against isolated temp DB
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        db_file = tmp_dir / "isolated.sqlite"
+        ctx_file = tmp_dir / "ctx.json"
+        mini_file = tmp_dir / "mini.json"
+        out_full = tmp_dir / "out" / "NVDA_full.md"
+        out_mob = tmp_dir / "out" / "NVDA_mob.md"
+
+        ctx_file.write_text(json.dumps([ctx_cn, ctx_us], ensure_ascii=False), encoding="utf-8")
+        mini_us = {
+            **minimal,
+            "code": "nvda",
+            "dashboard": {
+                **minimal["dashboard"],
+                "data_perspective": {},
+            },
+        }
+        mini_file.write_text(json.dumps(mini_us, ensure_ascii=False), encoding="utf-8")
+
+        old_db_env = os.environ.get("STOCK_ANALYSIS_DB_PATH")
+        os.environ["STOCK_ANALYSIS_DB_PATH"] = str(db_file)
+        try:
+            buf = io.StringIO()
+            ns = type("RenderArgs", (), {
+                "json_file": str(mini_file),
+                "save": True,
+                "strategy": None,
+                "out": str(out_full),
+                "mobile_out": str(out_mob),
+                "mode": "full",
+                "merge_context": str(ctx_file),
+                "print_mobile": True,
+            })()
+            with redirect_stdout(buf):
+                rc = cli_main.cmd_render(ns)
+            assert rc == 0
+            assert out_full.exists() and out_mob.exists()
+            full_txt = out_full.read_text(encoding="utf-8")
+            mob_txt = out_mob.read_text(encoding="utf-8")
+            assert "NVIDIA Corporation (NVDA)" in full_txt
+            assert "价格上下限预测区间" in full_txt
+            assert "决策速览（AI 总结）" in buf.getvalue()
+            assert mob_txt.strip() in buf.getvalue()
+
+            store = HistoryStore(db_path=db_file)
+            hist_rows = store.get_recent("NVDA", limit=5)
+            pb_rows = store.get_price_bound_history("NVDA", limit=5)
+            assert len(hist_rows) == 1 and hist_rows[0]["strategy_name"] == "bollinger_squeeze"
+            assert len(pb_rows) == 3
+
+            # Backward compatibility: v1.2.0 render without --merge-context and without --print-mobile
+            v12_full = tmp_dir / "out" / "v12_full.md"
+            v12_mob = tmp_dir / "out" / "v12_mob.md"
+            buf_v12 = io.StringIO()
+            ns_v12 = type("RenderArgs", (), {
+                "json_file": str(mini_file),
+                "save": False,
+                "strategy": None,
+                "out": str(v12_full),
+                "mobile_out": str(v12_mob),
+                "mode": "full",
+                "merge_context": None,
+                "print_mobile": False,
+            })()
+            with redirect_stdout(buf_v12):
+                rc2 = cli_main.cmd_render(ns_v12)
+            assert rc2 == 0
+            assert v12_full.exists() and v12_mob.exists()
+            assert "决策速览（AI 总结）" not in buf_v12.getvalue()
+        finally:
+            if old_db_env is None:
+                os.environ.pop("STOCK_ANALYSIS_DB_PATH", None)
+            else:
+                os.environ["STOCK_ANALYSIS_DB_PATH"] = old_db_env
+
+
+def test_distill_mobile_summary_completeness_and_budget():
+    ctx = _build_synthetic_rich_context("300308", "cn", "中际旭创")
+    # Stress test with intentionally verbose text and NO ai_mobile_summary
+    long_text = "创业板与算力板块放量共振上行，" + "基本面订单景气持续验证且机构持仓稳定，" * 6
+    minimal = {
+        "code": "300308",
+        "sentiment_score": 68,
+        "operation_advice": "观望",
+        "action": "watch",
+        "decision_type": "hold",
+        "trend_prediction": "多头整理",
+        "confidence_level": "高",
+        "analysis_summary": long_text,
+        "dashboard": {
+            "core_conclusion": {
+                "one_sentence": long_text,
+                "time_sensitivity": "下一交易日开盘确认后",
+                "position_advice": {"no_position": "等待缩量回踩支撑分批建仓", "has_position": "沿MA10持有并止盈1/3"},
+            },
+            "intelligence": {
+                "sentiment_summary": "2026-12-06 偏多情绪占优",
+                "earnings_outlook": "Q4高端光模块交付环比继续提升",
+                "latest_news": long_text,
+                "positive_catalysts": ["AI算力资本开支超预期且1.6T导入加速", "主力资金连续净流入支撑趋势"],
+                "risk_alerts": ["乖离偏高谨防冲高回落洗盘", "海外关税与供应链扰动风险"],
+            },
+            "phase_decision": {
+                "immediate_action": "立即买入",
+                "watch_conditions": ["看多触发：放量突破前高并站稳均线", "风控触发：有效跌破止损线减仓"],
+            },
+            "battle_plan": {
+                "sniper_points": {"ideal_buy": "135.0–137.5", "stop_loss": "126.5", "take_profit": "152.0"},
+                "position_strategy": {"suggested_position": "25%", "entry_plan": "分2批在135.5附近低吸", "risk_control": "跌破126.5止损"},
+                "strategy_execution": {
+                    "logic": "布林收口突破配合景气催化顺势跟踪",
+                    "scenario_strong": "高开冲高不追，持仓逢压力兑现三分之一",
+                    "scenario_trigger": "回踩135.5缩量企稳后分两批建仓",
+                    "invalidation": "放量跌破126.5策略失效坚决止损",
+                },
+            },
+        },
+    }
+    merged = merge_context_into_result(minimal, ctx)
+    guarded, adjs = apply_decision_guardrails(merged, phase_context=ctx["market_phase_context"])
+    guarded.setdefault("_guardrail_adjustments", adjs)
+    assert "ai_mobile_summary" not in guarded
+
+    ms = _distill_mobile_summary(guarded)
+    for req_key in (
+        "headline",
+        "news_summary",
+        "positive_one_liner",
+        "risk_one_liner",
+        "polymarket_top",
+        "snapshot_line",
+        "price_levels",
+        "price_bounds",
+        "price_bounds_lines",
+        "watch_conditions",
+        "strategy_execution",
+        "next_trigger",
+        "phase_tag",
+        "guardrail_note",
+    ):
+        assert ms.get(req_key), f"Missing auto-distilled field: {req_key}"
+
+    assert len(ms["polymarket_top"]) <= 3
+    assert any("[产业链代理:" in p for p in ms["polymarket_top"])
+    assert all("https://" not in p for p in ms["polymarket_top"])
+    for lvl_key in ("support", "resistance", "stop_loss", "take_profit"):
+        assert ms["price_levels"].get(lvl_key), f"Missing price_levels.{lvl_key}"
+    for h_key in ("d1", "d5", "d20"):
+        h_obj = ms["price_bounds"][h_key]
+        assert h_obj.get("lower_80") and h_obj.get("upper_80") and h_obj.get("lower_95") and h_obj.get("upper_95")
+    assert len(ms["watch_conditions"]) == 2
+    for se_key in ("logic", "scenario_strong", "scenario_trigger", "invalidation"):
+        assert ms["strategy_execution"].get(se_key), f"Missing strategy_execution.{se_key}"
+
+    mob_md = render_mobile_summary_markdown([guarded])
+    assert "|---|" not in mob_md
+    assert "关键支撑位" in mob_md and "关键压力位" in mob_md
+    assert "预测区间（" in mob_md and "1日" in mob_md and "5日" in mob_md and "20日" in mob_md
+    assert "护栏" in mob_md
+    byte_len = len(mob_md.encode("utf-8"))
+    assert byte_len <= 3200, f"Auto-distilled single-stock mobile MD exceeded 3200B: {byte_len}"
+    sanitized = _sanitize_wecom_markdown(mob_md)
+    for bad in ("🟡", "🧭", "🛡️", "🗣️"):
+        assert bad not in sanitized
+    assert len(split_utf8_chunks(sanitized)) == 1
+
+    # Explicit ai_mobile_summary retains priority
+    guarded["ai_mobile_summary"] = {
+        "headline": "显式手写摘要优先保留。",
+        "news_summary": "手写新闻段落。",
+        "positive_one_liner": "手写利好。",
+        "risk_one_liner": "手写风险。",
+    }
+    ms_exp = _distill_mobile_summary(guarded)
+    assert ms_exp["headline"] == "显式手写摘要优先保留。"
+    assert ms_exp["news_summary"] == "手写新闻段落。"
+
+
 if __name__ == "__main__":
     test_market_normalization()
     test_trend_and_quant_engine()
@@ -843,4 +1332,7 @@ if __name__ == "__main__":
     test_supply_chain_proxy_resolution_and_isolation()
     test_price_bounds_racpe_limits_and_backtest()
     test_dual_track_storage_and_rendering()
+    test_context_compact_and_save_context()
+    test_merge_context_and_render_cli()
+    test_distill_mobile_summary_completeness_and_budget()
     print("ALL_UNIT_TESTS_PASSED")

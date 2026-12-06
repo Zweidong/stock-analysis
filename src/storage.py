@@ -7,6 +7,7 @@ Mirrors ZhuLinsen/daily_stock_analysis/src/storage.py history tracking.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -23,7 +24,11 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "stock_analy
 
 class HistoryStore:
     def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        else:
+            env_db = os.environ.get("STOCK_ANALYSIS_DB_PATH", "").strip()
+            self.db_path = Path(env_db) if env_db else DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 

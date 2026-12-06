@@ -31,6 +31,7 @@ from src.decision_engine import (
     apply_decision_guardrails,
     build_analysis_context,
     format_context_markdown,
+    merge_context_into_result,
     render_dashboard_markdown,
     render_mobile_summary_markdown,
 )
@@ -64,6 +65,12 @@ def cmd_context(args: argparse.Namespace) -> int:
         )
         contexts.append(ctx)
 
+    if args.save_context:
+        save_path = Path(args.save_context)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_text(json.dumps(contexts, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        print(f"Context saved to {save_path}", file=sys.stderr)
+
     if args.json:
         out_obj = contexts[0] if len(contexts) == 1 else contexts
         print(json.dumps(out_obj, ensure_ascii=False, indent=2))
@@ -71,7 +78,7 @@ def cmd_context(args: argparse.Namespace) -> int:
         for i, ctx in enumerate(contexts):
             if i > 0:
                 print("\n" + "=" * 60 + "\n")
-            print(format_context_markdown(ctx))
+            print(format_context_markdown(ctx, compact=args.compact))
     return 0
 
 
@@ -80,11 +87,35 @@ def cmd_render(args: argparse.Namespace) -> int:
     data = json.loads(raw_text)
     items = data if isinstance(data, list) else [data]
 
+    ctx_by_code: dict[str, dict] = {}
+    if getattr(args, "merge_context", None):
+        ctx_raw = json.loads(Path(args.merge_context).read_text(encoding="utf-8"))
+        ctx_list = ctx_raw if isinstance(ctx_raw, list) else [ctx_raw]
+        for c in ctx_list:
+            if not isinstance(c, dict):
+                continue
+            for raw_k in (c.get("code"), c.get("raw_code")):
+                if raw_k:
+                    k_str = str(raw_k).strip()
+                    ctx_by_code[k_str.upper()] = c
+                    norm_k, _ = normalize_stock_code(k_str)
+                    ctx_by_code[norm_k.upper()] = c
+
     store = HistoryStore()
     history_by_code = {}
     processed = []
     for item in items:
-        item, adjustments = apply_decision_guardrails(item)
+        phase_ctx = None
+        if ctx_by_code:
+            raw_item_code = str(item.get("code") or "").strip()
+            matched_ctx = ctx_by_code.get(raw_item_code.upper())
+            if matched_ctx is None and raw_item_code:
+                norm_item_code, _ = normalize_stock_code(raw_item_code)
+                matched_ctx = ctx_by_code.get(norm_item_code.upper())
+            if matched_ctx is not None:
+                item = merge_context_into_result(item, matched_ctx)
+                phase_ctx = matched_ctx.get("market_phase_context")
+        item, adjustments = apply_decision_guardrails(item, phase_context=phase_ctx)
         if adjustments:
             item.setdefault("_guardrail_adjustments", adjustments)
         code = str(item.get("code", ""))
@@ -123,13 +154,19 @@ def cmd_render(args: argparse.Namespace) -> int:
         Path(args.mobile_out).write_text(mobile_md, encoding="utf-8")
         print(f"Mobile summary saved to {args.mobile_out}")
 
-    if not args.out and not args.mobile_out:
+    if args.out or args.mobile_out:
+        if getattr(args, "print_mobile", False):
+            print()
+            print(mobile_md)
+    else:
         if args.mode == "mobile":
             print(mobile_md)
         elif args.mode == "both":
             print(mobile_md)
             print("\n" + "=" * 60 + "\n")
             print(full_md)
+        elif getattr(args, "print_mobile", False):
+            print(mobile_md)
         else:
             print(full_md)
     return 0
@@ -382,6 +419,8 @@ def main() -> int:
     p_ctx.add_argument("--social", default=None, help="On-demand social sources via last30days (e.g. 'reddit,tiktok')")
     p_ctx.add_argument("--social-depth", default="default", choices=["quick", "default"], help="Social fetch depth when --social is set (default: default)")
     p_ctx.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ctx.add_argument("--compact", action="store_true", help="Output compact context Markdown (keeps all numbers/tables/alerts, strips PM URLs & condenses strategy instructions)")
+    p_ctx.add_argument("--save-context", default=None, help="Save full structured contexts list as UTF-8 JSON to path (auto-creates parent dirs)")
     p_ctx.set_defaults(func=cmd_context)
 
     p_ren = sub.add_parser("render", help="Validate guardrails & render Decision Dashboard Markdown")
@@ -391,6 +430,8 @@ def main() -> int:
     p_ren.add_argument("--out", "-o", default=None, help="Output Markdown path (full report by default, or mobile if --mode mobile)")
     p_ren.add_argument("--mobile-out", "-m", default=None, help="Optional output path for Layer-2 AI mobile summary Markdown (e.g. reports/NVDA_YYYY-MM-DD_mobile.md)")
     p_ren.add_argument("--mode", default="full", choices=["full", "mobile", "both"], help="Render mode: 'full' (default archive style), 'mobile' (AI mobile summary), or 'both'")
+    p_ren.add_argument("--merge-context", default=None, help="Path to saved context JSON (from 'context --save-context') to non-destructively merge into results")
+    p_ren.add_argument("--print-mobile", action="store_true", help="Also print Layer-2 mobile summary to stdout when saving with --out / --mobile-out")
     p_ren.set_defaults(func=cmd_render)
 
     p_mkt = sub.add_parser("market-review", help="Fetch market indices & sectors for 大盘复盘")

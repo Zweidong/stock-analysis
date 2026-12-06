@@ -23,6 +23,7 @@ data/*.db
 data/*.db-*
 data/*.sqlite*
 data/proxy_cache/
+data/context_cache/
 reports/*.md
 reports/*.html
 reports/*.json
