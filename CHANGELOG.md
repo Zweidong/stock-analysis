@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-06
+
+- Added compact context Markdown and optional structured context export with `context --compact --save-context`.
+- Added `render --merge-context` to fill missing quantitative fields by ticker and pass market-phase information into decision guardrails.
+- Expanded automatic mobile report distillation and added `render --print-mobile` to print the mobile report while saving files.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

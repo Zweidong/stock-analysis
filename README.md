@@ -93,6 +93,17 @@ STOCK_LIST=600519,hk00700,NVDA,AAPL
 
 ---
 
+## v1.3 compact CLI workflow
+
+Save structured market data locally and send the compact Markdown to your AI assistant. Ask it to write a `verdict.json` with one decision per ticker and the corresponding `code`. The renderer fills missing quantitative fields from the saved context and applies its decision guardrails. The mobile summary can be distilled automatically from the resulting dashboard.
+
+```bash
+python main.py context NVDA --compact --save-context data/context_cache/nvda.json
+python main.py render verdict.json --merge-context data/context_cache/nvda.json --out reports/NVDA_report.md --mobile-out reports/NVDA_mobile.md --print-mobile
+```
+
+The CLI works without an AI API key. AI interpretation can be supplied by your own assistant. WeCom delivery is optional and uses `WECHAT_WEBHOOK_URL` in your local `.env`.
+
 ## CLI Usage
 
 ```bash

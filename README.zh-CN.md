@@ -93,6 +93,17 @@ STOCK_LIST=600519,hk00700,NVDA,AAPL
 
 ---
 
+## v1.3 瘦身版命令行流程
+
+把结构化行情保存到本地，将精简 Markdown 交给 AI 助手，并让它把逐只股票的研判和对应 `code` 写入 `verdict.json`。渲染时从本地上下文补齐缺失的量化字段，并执行决策护栏校验。渲染器可根据仪表盘自动提炼手机摘要。
+
+```bash
+python main.py context NVDA --compact --save-context data/context_cache/nvda.json
+python main.py render verdict.json --merge-context data/context_cache/nvda.json --out reports/NVDA_report.md --mobile-out reports/NVDA_mobile.md --print-mobile
+```
+
+命令行无需 AI API 密钥，可由自己的助手提供定性研判。企业微信推送可选，使用本地 `.env` 中的 `WECHAT_WEBHOOK_URL`。
+
 ## 常用命令
 
 ```bash
