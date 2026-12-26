@@ -117,9 +117,10 @@ def worker_main() -> None:
         context = build_analysis_context(
             job["code"], days=options["days"], bias_threshold=options["bias_threshold"],
             strategy_name=options["strategy"], include_polymarket=False,
-            enable_proxy_corr=False, persist_history=False,
+            enable_proxy_corr=False, persist_history=False, include_chart=True,
         )
         row = result_from_context(context)
+        context.pop("chart_history", None)
         supplement = row.pop("supplement")
         if supplement:
             row["reference"] = web_tasks.sections(supplement)
@@ -127,6 +128,29 @@ def worker_main() -> None:
     Path("result.json").write_text(
         json.dumps(web_tasks.json_data(result), ensure_ascii=False, allow_nan=False, default=str), encoding="utf-8",
     )
+
+
+def chart_bars(history):
+    """Use 59 warm-up closes for the first visible MA60. Never fill gaps."""
+    from src.quant_detail import number, record
+
+    rows = [record(item) for item in history[-119:]] if isinstance(history, list) else []
+    closes = [positive_price(item.get("close")) for item in rows]
+    bars = []
+    for end, item in enumerate(rows, 1):
+        if end <= len(rows) - 60 or not item.get("date"):
+            continue
+        bar = {key: positive_price(item.get(key)) for key in ("open", "high", "low", "close")}
+        if None in bar.values() or bar["low"] != min(bar.values()) or bar["high"] != max(bar.values()):
+            continue
+        bar["date"] = str(item["date"])[:10]
+        volume = number(item.get("volume"))
+        bar["volume"] = volume if volume is not None and volume >= 0 else None
+        for days in (5, 10, 20, 60):
+            window = closes[end-days:end]
+            bar[f"ma{days}"] = round(sum(window) / days, 4) if end >= days and all(window) else None
+        bars.append(bar)
+    return bars
 
 
 def result_from_context(context: dict) -> dict:
@@ -157,6 +181,7 @@ def result_from_context(context: dict) -> dict:
         "score": trend.get("signal_score"),
         "signal": trend.get("buy_signal"),
         "trend": trend.get("trend_status"),
+        "bars": chart_bars(context.get("chart_history") or context.get("recent_bars_10d")),
         "horizons": forecast_ranges(context),
         "detail": build_quant_detail(context),
         "supplement": format_context_markdown(context, compact=True, for_web=True) if sufficient else None,

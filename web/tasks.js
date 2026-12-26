@@ -26,9 +26,10 @@ function resetRecords() {
 function addRecord(row) {
   currentRecords.set(row.code, row.token);
   for (const select of records) {
-    if (select.disabled) select.replaceChildren();
+    if (select.disabled) select.replaceChildren(new Option("选择分析结果", ""));
     select.disabled = false;
     select.add(new Option(row.code + " · " + row.name, row.token));
+    if (row.id === selected) select.value = row.token;
     updateTaskButtons(select.closest(".task-panel"));
   }
   for (const id of ["history-code", "backtest-code"]) {
@@ -44,6 +45,8 @@ async function loadStrategies() {
     const response = await fetch("/api/options");
     if (!response.ok) throw new Error();
     const data = await response.json();
+    field("service").textContent = "● 服务在线";
+    field("service").className = "";
     if (!data.strategies.length) throw new Error();
     const group = element("optgroup");
     group.label = "手动指定";
@@ -51,6 +54,8 @@ async function loadStrategies() {
     field("strategy").append(group);
     status.hidden = true;
   } catch {
+    field("service").textContent = "选项不可用";
+    field("service").className = "offline";
     strategiesLoaded = false;
     status.textContent = "暂时无法读取手动策略列表。";
     status.hidden = false;
@@ -133,28 +138,6 @@ function supplementaryDetail(sections) {
   return detail;
 }
 
-function safeLink(source, raw) {
-  const allowed = {
-    polymarket: [/^(?:www\.)?polymarket\.com$/, /^\/event\/[a-z0-9-]+\/?$/],
-    reddit: [/^(?:(?:www|old)\.)?reddit\.com$/, /^\/r\/[A-Za-z0-9_]+\/comments\/[a-z0-9]+(?:\/[A-Za-z0-9_-]+)?\/?$/],
-    tiktok: [/^(?:www\.)?tiktok\.com$/, /^\/@[A-Za-z0-9_.]+\/video\/[0-9]{10,24}\/?$/],
-    news: [/^news\.google\.com$/, /^\/(?:rss\/)?articles\/[A-Za-z0-9_-]+\/?$/],
-  };
-  try {
-    if (typeof raw !== "string" || /[\s\\\x00-\x1f]/.test(raw)) return null;
-    const [host, route] = allowed[source];
-    const url = new URL(raw);
-    const path = decodeURIComponent(url.pathname);
-    if (url.protocol === "https:" && !url.port && !url.username && !url.password
-        && host.test(url.hostname) && route.test(path) && !/[\s\\\x00-\x1f]/.test(path)) {
-      return url.origin + url.pathname;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function formatTime(value) {
   if (!value) return "时间未提供";
   const parsed = Date.parse(value);
@@ -166,14 +149,7 @@ function formatTime(value) {
 function sourceItem(source, item) {
   const card = element("li", null, "source-item");
   const title = element("strong");
-  const target = safeLink(source, item.url);
-  if (target) {
-    const link = element("a", item.title);
-    link.href = target;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    title.append(link);
-  } else title.textContent = item.title;
+  title.textContent = item.title;
   const metadata = source === "polymarket"
     ? [marketScopes[item.scope] ?? "预测事件", item.tag, item.ends !== "N/A" ? "截止 " + item.ends : "截止时间未提供"]
     : [item.publisher, item.category, formatTime(item.time)];
@@ -359,6 +335,11 @@ for (const control of document.querySelectorAll("[data-task]")) {
     const panel = control.closest(".task-panel");
     if (panel.dataset.busy === "true") return;
     const action = control.dataset.task;
+    if (action === "notify" && !window.confirm("确认发送 " + panel.querySelector("select").selectedOptions[0].text + " 手机版报告至配置的企业微信群？")) {
+      field("notify-confirm").checked = false;
+      updateTaskButtons(panel);
+      return;
+    }
     const payload = taskPayload(action, panel);
     panel.dataset.busy = "true";
     const output = panel.querySelector(".task-output");
@@ -393,3 +374,5 @@ for (const control of document.querySelectorAll("[data-task]")) {
     }
   });
 }
+
+loadStrategies();

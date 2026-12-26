@@ -91,6 +91,7 @@ def build_analysis_context(
     social_depth: str = "default",
     enable_proxy_corr: bool = True,
     persist_history: bool = True,
+    include_chart: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute the complete quantitative + technical + fundamental + phase + intel data pipeline
@@ -370,6 +371,8 @@ def build_analysis_context(
         "prev_bar": prev_bar,
         "volume_change_ratio": vol_change_ratio,
         "recent_bars_10d": recent_bars,
+        **({"chart_history": df.tail(119).to_dict("records")}
+           if include_chart and df is not None else {}),
         "realtime": bundle["realtime"],
         "fundamentals": bundle["fundamentals"],
         "chip": bundle["chip"],

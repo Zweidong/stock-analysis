@@ -8,46 +8,33 @@
   <script src="/app.js" defer></script>
   <script src="/tasks.js" defer></script>
 </head>
-<body>
-  <header class="topbar">
-    <div class="shell topbar-inner">
-      <span class="brand-mark" aria-hidden="true">▥</span>
-      <span class="brand">Daily Stock Analysis</span>
-      <span class="local"><span aria-hidden="true"></span> 本地服务</span>
-    </div>
-  </header>
-  <main class="shell">
-    <section class="intro" aria-labelledby="title">
-      <div>
-        <h1 id="title">股票量化分析</h1>
-        <p>批量查看最新行情、技术趋势评分和未来价格区间。</p>
-      </div>
+<body id="tv-app" class="tv-shell">
+  <form id="analysis-form" autocomplete="off">
+    <header class="command">
+      <strong class="brand">▥ Daily Stock Analysis</strong>
+      <div class="search"><div id="chips"></div><input id="codes" maxlength="1000" placeholder="/ 输入代码" aria-label="股票代码"><small id="count">0/12</small></div>
+      <button id="run">运行分析 →</button>
+      <span id="service">连接中</span>
+      <button type="button" id="theme">☾ 暗色</button>
+      <button type="button" id="conv">国际色</button>
       <div class="layout-switch" role="group" aria-label="页面布局">
         <button type="button" data-mode="mobile" aria-pressed="false">手机版</button>
         <button type="button" data-mode="web" aria-pressed="false">网页版</button>
       </div>
-    </section>
-    <form id="analysis-form" autocomplete="off">
-      <h2>个股分析</h2>
-      <label for="codes">股票代码</label>
-      <textarea id="codes" name="codes" rows="3" maxlength="1000" aria-describedby="input-help"
-        placeholder="600519，00700.HK&#10;AAPL  2330.TW" spellcheck="false" required></textarea>
-      <fieldset class="controls sources-controls">
-        <legend>数据来源</legend>
-        <div class="switches">
+
+    </header>
+    <div class="options">
+      <div class="samples">示例 <button type="button" data-code="600519">贵州茅台</button><button type="button" data-code="00700.HK">腾讯控股</button><button type="button" data-code="AAPL">Apple</button></div>
+      <div class="switches">
           <label class="toggle"><input type="checkbox" role="switch" data-source="polymarket" checked> Polymarket</label>
           <label class="toggle"><input type="checkbox" role="switch" data-source="reddit"> Reddit</label>
           <label class="toggle"><input type="checkbox" role="switch" data-source="tiktok"> TikTok</label>
           <label class="toggle"><input type="checkbox" role="switch" data-source="news"> 新闻与催化</label>
         </div>
-      </fieldset>
-      <fieldset class="controls">
-        <legend>模型与设置</legend>
-        <div class="switches">
-          <label class="toggle"><input type="checkbox" role="switch" data-panel="ai"> AI 综合研判</label>
-          <label class="toggle"><input type="checkbox" role="switch" data-panel="settings"> 高级参数</label>
-        </div>
-        <div class="task-fields settings-fields" id="panel-settings" hidden>
+      <label class="toggle"><input type="checkbox" role="switch" data-panel="settings"> 高级参数</label>
+
+    </div>
+    <div class="task-fields settings-fields" id="panel-settings" hidden>
           <label>策略配置<select id="strategy"><option value="auto">自动匹配</option><option value="off">关闭策略</option></select></label>
           <label>K 线长度<input id="days" type="number" min="60" max="1200" value="300" required></label>
           <label>MA5 乖离阈值（%）<input id="bias" type="number" min="0.1" max="50" step="0.1" value="5" required></label>
@@ -55,31 +42,34 @@
           <label>社媒检索深度<select id="social-depth"><option value="default">标准</option><option value="quick">快速</option></select></label>
           <p id="settings-status" class="secondary" role="status" hidden></p>
         </div>
-      </fieldset>
-      <div class="form-footer">
-        <p id="input-help">用逗号、空格或换行分隔，每批最多 12 个代码。</p>
-        <button type="submit" id="run">运行分析 <span aria-hidden="true">→</span></button>
+
+  </form>
+  <p id="request-error" role="alert" hidden></p>
+  <main>
+    <nav aria-label="快捷操作">
+      <button data-jump="codes" title="搜索">⌕</button>
+      <button data-jump="chart-wrap" title="日线">▥</button>
+      <button data-jump="watch" title="观察列表">☷</button>
+      <button data-jump="dock" title="分析工具">▤</button>
+    </nav>
+    <section class="chart">
+      <div class="headline"><strong id="symbol">日线行情</strong><span id="quote"></span><span id="signal"></span>
+        <div class="periods"><button data-day="1">1日</button><button data-day="5" aria-pressed="true">5日</button><button data-day="20">20日</button></div>
       </div>
-    </form>
-    <section class="workspace" aria-labelledby="tools-title">
-      <div class="workspace-heading"><h2 id="tools-title">市场任务与归档</h2></div>
-      <div class="workspace-options">
-        <fieldset class="controls">
-          <legend>市场任务</legend>
-          <div class="switches">
-            <label class="toggle"><input type="checkbox" role="switch" data-panel="market"> 大盘复盘</label>
-            <label class="toggle"><input type="checkbox" role="switch" data-panel="backtest"> 区间回测</label>
-          </div>
-        </fieldset>
-        <fieldset class="controls">
-          <legend>结果与归档</legend>
-          <div class="switches">
-            <label class="toggle"><input type="checkbox" role="switch" data-panel="history"> 历史与对比</label>
-            <label class="toggle"><input type="checkbox" role="switch" data-panel="report"> 报告预览与导出</label>
-            <label class="toggle"><input type="checkbox" role="switch" data-panel="notify"> 企业微信</label>
-          </div>
-        </fieldset>
-      </div>
+      <div id="readout"></div>
+      <div id="chart-wrap"><canvas id="tv-chart" aria-label="日线量价与预测区间"></canvas></div>
+      <div class="legend">● MA5　<span>● MA10</span>　<b>● MA20</b>　<i>● MA60</i>　<small>VOL　 ·　 RACPE　80% / 95%</small></div>
+    </section>
+    <aside><h3>观察列表 <small id="total"></small></h3>
+      <div id="watch">等待分析</div>
+      <h3>技术趋势评分</h3>
+      <canvas id="gauge" width="480" height="220"></canvas>
+      <div id="levels"></div>
+    </aside>
+    <section id="dock">
+      <div class="tabs"><button data-view="quant">量化分析</button><button data-view="range">价格区间</button><button data-view="sources">补充来源</button><button data-view="market">大盘复盘</button><button data-view="backtest">区间回测</button><button data-view="ai">AI研判</button><button data-view="history">历史对比</button><button data-view="report">报告归档</button><button data-view="notify">企业微信</button></div>
+      <p id="progress" role="status">输入股票代码或选择示例，最多 12 只</p>
+      <div id="cards"></div>
       <div class="tasks">
         <section class="task-panel" id="panel-market" hidden>
           <h3>大盘复盘</h3>
@@ -138,18 +128,9 @@
           <div class="task-output" aria-live="polite"></div>
         </section>
       </div>
+
     </section>
-    <section class="results" aria-labelledby="results-title">
-      <header class="results-header">
-        <h2 id="results-title">分析结果</h2>
-        <p id="progress" role="status">等待输入股票代码</p>
-      </header>
-      <p id="request-error" role="alert" hidden></p>
-      <div id="cards"></div>
-    </section>
-    <footer class="notes">
-      <p>价格区间为 RACPE 模型估计。实时报价可能延迟，日线日期以行情源为准。</p>
-    </footer>
   </main>
+  <footer>价格区间为 RACPE 模型估计。实时报价可能延迟，日线日期以行情源为准。</footer>
 </body>
 </html>

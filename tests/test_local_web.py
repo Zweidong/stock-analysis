@@ -42,6 +42,25 @@ def serve():
 
 
 class LocalWebTests(unittest.TestCase):
+    def test_chart_history_and_legacy_results(self):
+        from datetime import date, timedelta
+
+        context = fixture_context()
+        context.pop("recent_bars_10d", None)
+        self.assertEqual(local_web.result_from_context(context)["bars"], [])
+        rows = [dict(date=str(date(2025, 1, 1) + timedelta(days=i)), open=i, high=i+1,
+                     low=i, close=i, volume=0) for i in range(1, 121)]
+        bars = local_web.result_from_context(dict(context, chart_history=rows))["bars"]
+        self.assertEqual(len(bars), 60)
+        self.assertEqual(bars[0]["ma60"], 31.5)
+        self.assertEqual([bars[-1][f"ma{d}"] for d in (5, 10, 20, 60)], [118, 115.5, 110.5, 90.5])
+        rows[-2]["close"] = float("nan")
+        rows[-1].pop("volume")
+        legacy = local_web.result_from_context(dict(context, recent_bars_10d=rows[-10:]))["bars"]
+        self.assertEqual(len(legacy), 9)
+        for key in ("volume", "ma5", "ma60"):
+            self.assertIsNone(legacy[-1][key])
+
     def test_defaults_and_switches(self):
         self.assertEqual(local_web.source_selection({"codes": "NVDA"}), ())
         self.assertEqual(local_web.settings({}), {
